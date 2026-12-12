@@ -492,23 +492,45 @@ final class StartupHelloResendTests: XCTestCase {
     /// running: the call sends at once, with no Safari launch and no 25 s wait
     /// for a startup hello that a running page never sends.
     func testMomentarilyUnlistedSafariSendsWithoutColdLaunchWait() async throws {
-        final class RunningSafari: RunningApplicationInstance {
-            let isTerminated = false
-            let processIdentifier: pid_t = 4242
-        }
         final class FlickeringList: @unchecked Sendable {
             private let lock = NSLock()
             private var listsSafari = true
-            let safari = RunningSafari()
-            func read() -> [any RunningApplicationInstance] { lock.withLock { listsSafari ? [safari] : [] } }
+            func read() -> [pid_t] { lock.withLock { listsSafari ? [4242] : [] } }
             func dropSafari() { lock.withLock { listsSafari = false } }
         }
-        let harness = try await makeHarness()
-        defer { harness.stop() }
         let list = FlickeringList()
-        let probe = RunningApplicationProbe(name: "Safari") { list.read() }
+        let probe = RunningApplicationProbe(
+            name: "Safari",
+            executableName: "Safari",
+            list: { list.read() },
+            pidState: { _ in .alive(name: "Safari") },
+            kernelTable: { .denied(errno: EPERM) },
+            log: { _ in }
+        )
         XCTAssertEqual(probe.read(), .listed(pid: 4242), "an earlier call saw Safari")
         list.dropSafari()
+        try await assertSendsWithoutColdLaunchWait(probe: probe)
+    }
+
+    /// The same, for a worker whose first read is already a miss: nothing was
+    /// seen earlier, and the kernel's process table has Safari.
+    func testFirstReadMissWithSafariInTheKernelTableSendsWithoutColdLaunchWait() async throws {
+        let probe = RunningApplicationProbe(
+            name: "Safari",
+            executableName: "Safari",
+            list: { [] },
+            pidState: { _ in .gone },
+            kernelTable: { .processes([.init(pid: 4242, name: "Safari")]) },
+            log: { _ in }
+        )
+        try await assertSendsWithoutColdLaunchWait(probe: probe)
+    }
+
+    /// With `probe` answering whether Safari is running, a call sends at once:
+    /// Safari is not launched and no 25 s startup-hello wait is scheduled.
+    private func assertSendsWithoutColdLaunchWait(probe: RunningApplicationProbe) async throws {
+        let harness = try await makeHarness()
+        defer { harness.stop() }
         harness.dispatcher.isSafariRunning = { probe.read().pid != nil }
         harness.dispatcher.openApplicationOverride = { XCTFail("Safari was launched"); return nil }
 

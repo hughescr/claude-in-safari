@@ -583,8 +583,9 @@ DOM events dispatched by the JS content-script world:
 
 For `type` and `key`, the CGEvent path is still used:
 
-1. **Look up Safari's PID** via `NSWorkspace.runningApplications`
-   (`SafariUIQueries.safariPid()`).
+1. **Look up Safari's PID** via the running-application list, confirmed
+   against the kernel's process table when the list leaves Safari out
+   (`SafariUIQueries.safariPid()`, `RunningApplicationProbe`).
 2. **JS resolve hop** — send a `_resolveOnly: true` request to the
    target tab's content world via `SFSafariApplication.dispatchMessage`.
    The JS handler returns `{ windowMatchURL }` — the URL of the target

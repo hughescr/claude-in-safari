@@ -2,15 +2,6 @@ import AppKit
 import Foundation
 import os.log
 
-/// What `RunningApplicationProbe` needs of a running application.
-/// `NSRunningApplication` conforms; tests use a fake.
-protocol RunningApplicationInstance: AnyObject {
-    var isTerminated: Bool { get }
-    var processIdentifier: pid_t { get }
-}
-
-extension NSRunningApplication: RunningApplicationInstance {}
-
 /// Whether an application is running, and its process id: the ONE reader of
 /// that for Safari (`RunningApplicationProbe.safari`), used by the dispatcher's
 /// cold-launch decision (`ToolDispatcher.isSafariRunning`) and by
@@ -26,71 +17,249 @@ extension NSRunningApplication: RunningApplicationInstance {}
 /// running" launched Safari and waited 25 s for a startup hello that a page
 /// already running never sends.
 ///
-/// The instance the list returned last does not flicker: its `isTerminated`
-/// turns true only when that process has exited (updated on the main run loop,
-/// which every mode that dispatches runs). So the probe keeps it, and an
-/// empty list reads as "not running" only when no instance was seen yet or
-/// the one seen last has exited.
+/// So an empty list is confirmed against the kernel, which has no such window,
+/// and never against `NSRunningApplication.isTerminated`: that property
+/// changes only while AppKit's event loop (`NSApplication.run()`) runs on the
+/// main thread — under `dispatchMain()` or `RunLoop.main.run()` it never turns
+/// true — which holds in the worker but is not something a probe should lean
+/// on.
+///
+/// The rule, in order:
+///  1. The list has the application: running; its pid is remembered.
+///  2. The list is empty, and the remembered pid is a live process
+///     (`kill(pid, 0)`: success or `EPERM`) still named like the application
+///     (a pid the kernel has handed to another program does not count):
+///     running.
+///  3. Otherwise the kernel's process table is searched for a process of that
+///     name: found means running (its pid is remembered).
+///  4. Not found, or the table could not be read (the sandbox may deny it):
+///     not running. A denied table is the state before this rule existed — a
+///     miss with nothing remembered reads as not running.
+///
+/// The first answer from each source is logged once at `notice`.
 final class RunningApplicationProbe: @unchecked Sendable {
 
     /// One reading.
     enum Reading: Equatable, Sendable {
         /// The list has the application.
         case listed(pid: pid_t)
-        /// The list left it out, but the instance seen last has not exited.
+        /// The list left it out, but the process remembered from an earlier
+        /// reading is alive.
         case unlistedButAlive(pid: pid_t)
-        /// The list left it out, and no instance was seen or the one seen last
-        /// has exited.
+        /// The list left it out, and nothing was remembered or it was gone, but
+        /// the kernel's process table has the application.
+        case foundInKernelTable(pid: pid_t)
+        /// None of the sources has it.
         case notRunning
 
         /// The running process's id; nil when not running.
         var pid: pid_t? {
             switch self {
-            case .listed(let pid), .unlistedButAlive(let pid): return pid
+            case .listed(let pid), .unlistedButAlive(let pid), .foundInKernelTable(let pid): return pid
             case .notRunning: return nil
             }
         }
     }
 
+    /// One process in the kernel's table.
+    struct KernelProcess: Equatable, Sendable {
+        let pid: pid_t
+        /// The kernel's name for it: the executable's name cut at 16 characters.
+        let name: String
+    }
+
+    /// What reading the kernel's process table produced.
+    enum KernelTable: Equatable, Sendable {
+        case processes([KernelProcess])
+        /// The read failed (the App Sandbox may refuse it); `errno` says why.
+        case denied(errno: Int32)
+    }
+
+    /// What the kernel says of one pid.
+    enum PidState: Equatable, Sendable {
+        case gone
+        /// The process exists; `name` is the kernel's name for it, nil when it
+        /// could not be read.
+        case alive(name: String?)
+    }
+
     private let name: String
-    private let list: () -> [any RunningApplicationInstance]
+    private let executableName: String
+    private let list: () -> [pid_t]
+    private let pidState: (pid_t) -> PidState
+    private let kernelTable: () -> KernelTable
+    private let log: (String) -> Void
     private let lock = NSLock()
-    private var lastSeen: (any RunningApplicationInstance)?
-    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
-                                category: "RunningApplicationProbe")
+    private var remembered: pid_t?
+    private var loggedSources = Set<String>()
 
-    /// `name` labels the log lines; `list` returns the running instances of
-    /// the application.
-    init(name: String, list: @escaping () -> [any RunningApplicationInstance]) {
+    /// `name` labels the log lines. `executableName` is the kernel's name for
+    /// the application's process (at most 16 characters). The three sources:
+    /// `list` returns the pids the running-application list has, `pidState`
+    /// asks the kernel about one pid, `kernelTable` reads the whole table.
+    /// `log` receives each source's first answer.
+    init(
+        name: String,
+        executableName: String,
+        list: @escaping () -> [pid_t],
+        pidState: @escaping (pid_t) -> PidState,
+        kernelTable: @escaping () -> KernelTable,
+        log: @escaping (String) -> Void
+    ) {
         self.name = name
+        self.executableName = executableName
         self.list = list
+        self.pidState = pidState
+        self.kernelTable = kernelTable
+        self.log = log
     }
 
-    /// Safari's probe, shared by the whole process: an instance seen by any
-    /// session's call confirms Safari for every later one.
-    static let safari = RunningApplicationProbe(name: "Safari") {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
-    }
+    private static let logger = Logger(subsystem: "com.rungie.claude-in-safari",
+                                       category: "RunningApplicationProbe")
 
-    /// Read the list now; fall back to the instance seen last when it is empty.
+    /// Safari's probe, shared by the whole process: a pid seen by any
+    /// session's call confirms Safari for every later one. Safari's process
+    /// is named `Safari`; "Safari Technology Preview" is a different
+    /// executable, and its name is cut to `Safari Technolog`, so it never
+    /// matches.
+    static let safari = RunningApplicationProbe(
+        name: "Safari",
+        executableName: "Safari",
+        list: {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari")
+                .filter { !$0.isTerminated }
+                .map(\.processIdentifier)
+        },
+        pidState: { KernelProcessTable.state(of: $0) },
+        kernelTable: { KernelProcessTable.userProcesses() },
+        log: { message in logger.notice("\(message, privacy: .public)") }
+    )
+
+    /// Read the sources now, in the order the type's documentation gives.
     func read() -> Reading {
         let listed = list()
-        let reading: Reading = lock.withLock {
-            if let instance = listed.first(where: { !$0.isTerminated }) {
-                lastSeen = instance
-                return .listed(pid: instance.processIdentifier)
+        if let pid = listed.first {
+            lock.withLock { remembered = pid }
+            noteSource("list", "the running-application list has \(name) (pid \(pid))")
+            return .listed(pid: pid)
+        }
+        let known = lock.withLock { remembered }
+        if let known {
+            switch pidState(known) {
+            case .alive(let processName) where processName == nil || processName == executableName:
+                noteSource(
+                    "remembered-pid",
+                    "\(name) is missing from the running-application list, but its process \(known) seen earlier is alive: counted as running"
+                )
+                return .unlistedButAlive(pid: known)
+            case .alive, .gone:
+                lock.withLock { if remembered == known { remembered = nil } }
             }
-            if let last = lastSeen, !last.isTerminated {
-                return .unlistedButAlive(pid: last.processIdentifier)
+        }
+        switch kernelTable() {
+        case .processes(let processes):
+            let matches = processes.filter { $0.name == executableName }
+            if let match = matches.first(where: { $0.pid == known }) ?? matches.first {
+                lock.withLock { remembered = match.pid }
+                noteSource(
+                    "kernel-table",
+                    "\(name) is missing from the running-application list and no earlier process is alive, but the kernel's process table has it (pid \(match.pid)): counted as running"
+                )
+                return .foundInKernelTable(pid: match.pid)
             }
-            lastSeen = nil
+            return .notRunning
+        case .denied(let code):
+            noteSource(
+                "kernel-table-denied-\(code)",
+                "\(name) is missing from the running-application list and the kernel's process table cannot be read (errno \(code)): counted as not running"
+            )
             return .notRunning
         }
-        if case .unlistedButAlive(let pid) = reading {
-            logger.notice(
-                "\(self.name, privacy: .public) is missing from the running-application list, but its process \(pid, privacy: .public) seen last has not exited: counted as running"
+    }
+
+    /// Log the first answer of a source.
+    private func noteSource(_ source: String, _ message: String) {
+        let first = lock.withLock { loggedSources.insert(source).inserted }
+        if first { log(message) }
+    }
+}
+
+/// The kernel's view of processes, by public API only: `kill(pid, 0)` and
+/// `sysctl` (`KERN_PROC`). Both work inside the App Sandbox: `sysctl` returns
+/// the whole table, and `kill(pid, 0)` answers `EPERM` for a process that
+/// exists (still "exists") and `ESRCH` for one that does not.
+enum KernelProcessTable {
+
+    /// Whether `pid` is a live process and, when the kernel says, its name.
+    /// `kill(pid, 0)` decides existence: success or `EPERM` is alive, anything
+    /// else gone. A zombie (exited, not yet reaped) is gone.
+    static func state(of pid: pid_t) -> RunningApplicationProbe.PidState {
+        guard pid > 0 else { return .gone }
+        errno = 0
+        if kill(pid, 0) != 0, errno != EPERM { return .gone }
+        guard let info = singleProcess(pid) else { return .alive(name: nil) }
+        if isZombie(info) { return .gone }
+        return .alive(name: processName(info))
+    }
+
+    /// The current user's processes (every process Safari could be).
+    static func userProcesses() -> RunningApplicationProbe.KernelTable {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
+        switch read(&mib) {
+        case .failure(let error): return .denied(errno: error.code)
+        case .success(let table):
+            return .processes(
+                table.filter { !isZombie($0) }
+                    .map { .init(pid: $0.kp_proc.p_pid, name: processName($0)) }
             )
         }
-        return reading
+    }
+
+    private static func isZombie(_ info: kinfo_proc) -> Bool {
+        Int32(info.kp_proc.p_stat) == SZOMB
+    }
+
+    private struct ReadError: Error { let code: Int32 }
+
+    /// `sysctl` of a `KERN_PROC` list. The table can grow between the size
+    /// query and the read (`ENOMEM`), so the size gets headroom and the read is
+    /// retried.
+    private static func read(_ mib: inout [Int32]) -> Result<[kinfo_proc], ReadError> {
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var lastCode = ENOMEM
+        for _ in 0..<4 {
+            var size = 0
+            if sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) != 0 { return .failure(ReadError(code: errno)) }
+            size += size / 4 + 16 * stride
+            var buffer = [UInt8](repeating: 0, count: size)
+            if sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) != 0 {
+                lastCode = errno
+                if lastCode == ENOMEM { continue }
+                return .failure(ReadError(code: lastCode))
+            }
+            let count = size / stride
+            let table = buffer.withUnsafeBytes { raw in
+                (0..<count).map { raw.loadUnaligned(fromByteOffset: $0 * stride, as: kinfo_proc.self) }
+            }
+            return .success(table)
+        }
+        return .failure(ReadError(code: lastCode))
+    }
+
+    /// One process's entry, nil when the kernel has none or the read failed.
+    private static func singleProcess(_ pid: pid_t) -> kinfo_proc? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard case .success(let table) = read(&mib) else { return nil }
+        return table.first { $0.kp_proc.p_pid == pid }
+    }
+
+    /// The kernel's name for a process: its executable's name, cut at 16
+    /// characters.
+    static func processName(_ info: kinfo_proc) -> String {
+        var comm = info.kp_proc.p_comm
+        let capacity = MemoryLayout.size(ofValue: comm)
+        return withUnsafePointer(to: &comm) {
+            $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+        }
     }
 }

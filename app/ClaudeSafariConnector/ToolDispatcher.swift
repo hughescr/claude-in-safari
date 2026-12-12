@@ -172,10 +172,10 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Whether Safari is running (input to `needsColdLaunchPreCheck`), read by
     /// `RunningApplicationProbe.safari`, which confirms an empty
-    /// running-application list against the Safari process seen last (the
-    /// list alone can omit a running Safari for a moment, and every such miss
-    /// cost a 25 s wait). Tests replace it so a listening mailbox never
-    /// launches the real Safari.
+    /// running-application list against the kernel (the Safari pid seen last,
+    /// else the process table; the list alone can omit a running Safari for a
+    /// moment, and every such miss cost a 25 s wait). Tests replace it so a
+    /// listening mailbox never launches the real Safari.
     var isSafariRunning: () -> Bool = {
         RunningApplicationProbe.safari.read().pid != nil
     }

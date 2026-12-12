@@ -123,8 +123,8 @@ public enum SafariUIQueries {
     /// Returns Safari's PID if it's running, or nil if Safari is not
     /// running. Reads `RunningApplicationProbe.safari` on every call: the
     /// running-application list (a Safari restart shows at once), confirmed
-    /// against the Safari process seen last when the list leaves Safari out
-    /// for a moment.
+    /// against the kernel (the Safari pid seen last, else the process table)
+    /// when the list leaves Safari out for a moment.
     ///
     /// We deliberately do NOT launch Safari from here — that's the
     /// dispatcher's job, gated on `mailbox.isListening` and the cold-launch
