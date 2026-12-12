@@ -5,13 +5,14 @@
  * encodes them into an animated GIF while the recording runs. The four
  * actions:
  *
- *   - `start_recording` — start the recording's GIF encoder (a Web Worker
- *     running the WebAssembly encoder: `gif-encoder.ts`, `gif-worker.ts`,
- *     `wasm/gif-encoder/`), capture the first frame and start the periodic
- *     capture timer. No-op if already recording.
- *   - `stop_recording`  — clear the timer, capture the final frame, wait for
- *     the encoder to add every capture, and finish the GIF; the finished
- *     bytes are kept for `export` and the worker is released.
+ *   - `start_recording` — check the tab, start the recording's GIF encoder (a
+ *     Web Worker running the WebAssembly encoder: `gif-encoder.ts`,
+ *     `gif-worker.ts`, `wasm/gif-encoder/`), capture the first frame and start
+ *     the periodic capture timer. No-op if already recording.
+ *   - `stop_recording`  — stop the timer, let the capture in progress end,
+ *     capture the final frame, wait for the encoder to add every capture, and
+ *     finish the GIF; the finished bytes are kept for `export` and the worker
+ *     is released.
  *   - `export`          — hand over the GIF: the finished one of a stopped
  *     recording, or, for a recording still running, the GIF of the captures
  *     so far (the recording goes on). The result reports `gifSize` (bytes).
@@ -22,6 +23,29 @@
  *     client. Safari has no `downloads` WebExtension API.
  *   - `clear`           — drop the recording, its GIF and any timer state, and
  *     release its encoder.
+ *
+ * ## One recording at a time per tab
+ *
+ * Each `start_recording` makes a new {@link Recording}; everything a
+ * recording does (its ticks, its stop, an export of it) acts on that object
+ * alone, so work that finishes late never touches the recording that replaced
+ * it. A recording moves through four phases: `starting` (setup: the tab
+ * check, the encoder, the first frame), `recording` (the timer runs),
+ * `stopping` (entered at once, before any wait, when it is asked to stop or a
+ * cap or a failure stops it: its last captures finish into the GIF) and
+ * `stopped`. A recording stops once: every `stop_recording` that comes while
+ * it stops shares that stop. Setup and stop of a tab run one after the other:
+ * a `stop_recording` during setup waits for it (a start that fails leaves no
+ * recording behind, and the stop reports `notStarted`), and a
+ * `start_recording` during a stop waits for the stop to end.
+ *
+ * Every wait on the browser — a tab check, a capture, the viewport-size
+ * script, turning a capture into bytes, a page-side decode, and a stop's wait
+ * for the capture in progress and for its final capture — lasts at most
+ * {@link GIF_BROWSER_WAIT_TIMEOUT_MS}; requests to the GIF worker have their
+ * own limit (`GIF_WORKER_REQUEST_TIMEOUT_MS`). A capture that does not answer
+ * in time is a skipped frame; a page-side decode that does not is the
+ * recording's failure, naming the phase; so a stop always ends.
  *
  * ## Encoded as it is captured
  *
@@ -40,32 +64,36 @@
  * never changes the GIF's size or distorts a frame. Each frame is shown until
  * the next frame that changed something was captured, so a stretch with no
  * frames (the tab was not active, a capture was skipped) lasts as long in the
- * GIF as it did. The encoder learns its palette from the first frame and gives
- * a later frame that palette fits poorly a palette of its own, writes only the
- * part of each frame that changed, and folds a frame identical to the one
- * before into its delay. `options.quality` (1–30, default 10), read from
- * `start_recording`, is the palette learner's sampling factor: 1 learns from
- * every pixel (best, slowest), 30 from one in thirty. An `export` asking for
- * another quality gets the GIF as recorded, with a `note` saying so.
+ * GIF as it did. Capture times come from a clock that never goes backwards
+ * (`performance.now()`, and a reading never earlier than the one before),
+ * clamped to {@link MAX_RECORDING_MS} and, for a capture that finishes while
+ * the recording stops, to the stop's time. The encoder learns its palette from
+ * the first frame and gives a later frame that palette fits poorly a palette
+ * of its own, writes only the part of each frame that changed, and folds a
+ * frame identical to the one before into its delay. `options.quality` (1–30,
+ * default 10), read from `start_recording`, is the palette learner's sampling
+ * factor: 1 learns from every pixel (best, slowest), 30 from one in thirty.
+ * An `export` asking for another quality gets the GIF as recorded, with a
+ * `note` saying so.
  *
- * ## Frames are of the recorded tab only
+ * ## Frames are of the recorded tab only, as far as two checks can tell
  *
  * Every frame (the initial one, each interval tick, the final one) is taken
  * only while `tabId` is the active tab of its window, checked with
  * `tabs.get` just before AND just after `captureVisibleTab` (which captures
  * whatever tab is active in the window). A frame is skipped when either check
- * fails, so another tab's pixels are never recorded; the recorder never
- * activates the tab itself. A tab moved to another window is captured in the
- * window it is now in.
+ * fails; the recorder never activates the tab itself. The two checks cannot
+ * see the window switch to another tab and back between them: a capture taken
+ * in that moment would hold the other tab's pixels. A tab moved to another
+ * window is captured in the window it is now in.
  *
- * ## v1 limitations (documented inline; not bugs)
+ * ## Limitations
  *
- * - **GIF recordings do not survive a bg-page unload.** The capture interval
- *   (~200 ms, driven by `setInterval`), the encoder worker and the GIF are
- *   held in the bg page's memory. If Safari unloads the bg page during an
- *   active recording (idle-unload cycle), the timer is silently dropped and
- *   the recording is lost. Callers should issue `stop_recording` / `export`
- *   before expected idle periods.
+ * - **A recording does not survive a background-page unload.** The capture
+ *   timer, the encoder worker and the GIF live in the background page's
+ *   memory. If Safari unloads the page during a recording, the recording is
+ *   gone: the next `stop_recording` reports `notStarted` and `export` is
+ *   `invalid_state`.
  * - **Viewport only**: `captureVisibleTab` cannot scroll-stitch. Long pages
  *   are cropped at the visible region.
  * - **No click overlays** — the Chrome upstream uses Chrome DevTools Protocol
@@ -89,25 +117,21 @@
  *
  * A capture tick that comes while the previous tick's frame is still being
  * captured is skipped, so a slow capture never piles up work. When the frame
- * or duration cap is reached the next interval tick auto-stops the recording;
- * the size cap stops it as soon as the encoder refuses a frame. The timer is
- * cleared, the `recording` flag is flipped to false and the GIF is finished.
- * A subsequent `stop_recording` call returns its counts (it observes the
- * already-stopped state and short-circuits the final-frame capture). The
- * recording remembers which cap stopped it, and the results of
- * `stop_recording` and `export` say so (`stoppedBy` and `limit`, present only
- * for a recording the connector stopped; a fresh `start_recording` forgets
- * it). A failure of the encoder also stops the recording; the next
- * `stop_recording` and every `export` then fail with it.
+ * or duration cap is reached the next interval tick stops the recording; the
+ * size cap stops it as soon as the encoder refuses a frame, and a failure of
+ * the encoder as soon as it happens. A `stop_recording` takes no final frame
+ * past a cap. The results of `stop_recording` and `export` name the cap that
+ * decided where the GIF ends (`stoppedBy` and `limit`; a frame refused for
+ * the GIF's size counts over any other cap), and only for such a recording. A
+ * failed recording's next `stop_recording` and every `export` fail with its
+ * failure.
  *
  * ## start_recording-after-stop contract
  *
- * `start_recording` is *always* a clean slate. When called against a tab
- * whose state is `recording=false` (whether stopped explicitly via
- * `stop_recording` or implicitly via the auto-stop above), the new session
- * drops the previous recording's GIF and resets `state.pausedMs = 0` BEFORE
- * scheduling the new capture loop. Callers who want the prior recording MUST
- * call `export` BEFORE calling `start_recording` again.
+ * `start_recording` is *always* a clean slate: against a tab whose recording
+ * has stopped (by `stop_recording` or by itself) it drops that recording and
+ * its GIF before the new one starts. Callers who want the prior recording
+ * MUST call `export` BEFORE calling `start_recording` again.
  */
 
 import { InternalError, InvalidParamsError, InvalidStateError } from '../../errors';
@@ -115,7 +139,7 @@ import { type ExecuteScriptBrowserApi, encodeBase64, requireTab } from '../../sh
 import { isObject } from '../../utils';
 import { type GifEncoderApi, buildWorkerGifEncoder } from './gif-encoder';
 import { type FrameGeometry, type GifFramesApi, defaultGifFramesApi, planFrameSize } from './gif-frames';
-import { type Capture, GifRecordingStream, MAX_QUEUED_CAPTURE_BYTES, type PreparedCapture } from './gif-stream';
+import { type Capture, type FinishedGif, GifRecordingStream, MAX_QUEUED_CAPTURE_BYTES, type PreparedCapture } from './gif-stream';
 import { speedForQuality } from './gif-wasm';
 import { type CaptureBrowserApi, readTabViewportSize } from './screenshot';
 import { pngDataUrlSize } from './screenshot-scale';
@@ -144,35 +168,44 @@ const CAPTURE_INTERVAL_MS = 200;
  * in the codebase is capped (console: 1000 entries; network: 500 entries;
  * pattern length: 200 chars), so a forgotten recording must stop too.
  *
- * When the recording reaches this size the next interval tick auto-stops the
- * session, and the GIF so far is kept for `stop_recording` / `export`.
+ * When the recording reaches this size the next interval tick stops it, and
+ * a `stop_recording` takes no final frame; the GIF so far is kept for
+ * `stop_recording` / `export`.
  */
 export const MAX_FRAMES = 6000;
 
 /**
- * Hard cap on recording wall-clock duration in milliseconds (20 minutes).
- * Distinct from {@link MAX_FRAMES} because dropped/throttled captures (e.g.
- * the service worker is suspended) yield fewer frames than the rate would
- * predict — the wall-clock cap still fires.
+ * Hard cap on recording duration in milliseconds (20 minutes). Distinct from
+ * {@link MAX_FRAMES} because dropped/throttled captures (e.g. the tab is not
+ * active) yield fewer frames than the rate would predict — the duration cap
+ * still fires. Every capture time and the GIF's end are clamped to it.
  */
 export const MAX_RECORDING_MS = 20 * 60 * 1000;
 
 /**
- * Slice of `globalThis.setInterval` / `clearInterval` we depend on. Typed as
- * primitive numbers and `unknown` for the timer handle so the surface works
- * both in browser/service-worker (number) and Node/Bun (Timeout) without a
- * cast at the call site.
+ * How long one wait on the browser may last (5 s): a tab check, a capture, the
+ * viewport-size script, turning a capture into bytes, a page-side decode, and
+ * a stop's wait for the capture in progress and for its final capture (see
+ * the file comment). Far above what each takes (a capture of a 4112 × 2476
+ * page takes well under a second), and short enough that a stop whose final
+ * capture never answers still ends well inside the app's wait for the call.
+ */
+export const GIF_BROWSER_WAIT_TIMEOUT_MS = 5000;
+
+/**
+ * The timers and the clock the recorder uses. Production: the background
+ * page's globals; tests pass a deterministic stub.
  */
 export interface GifTimerApi {
     setInterval:   (cb: () => void, ms: number) => unknown
     clearInterval: (handle: unknown) => void
+    /** Call `callback` once after `ms` milliseconds; the returned function cancels it. */
+    startTimeout:  (callback: () => void, ms: number) => () => void
+    /** Milliseconds on a clock meant not to go backwards; the recorder never lets a reading go back all the same. */
     now:           () => number
 }
 
-/**
- * Production timer using the WebExtensions service-worker globals. Tests pass
- * a deterministic stub.
- */
+/** Production timers: the background page's globals, and `performance.now()` (monotonic) for the clock. */
 const defaultGifTimerApi: GifTimerApi = {
     setInterval:   (cb, ms) => globalThis.setInterval(cb, ms),
     clearInterval: (h)      => {
@@ -181,7 +214,13 @@ const defaultGifTimerApi: GifTimerApi = {
         // boundary cast: clearInterval is overloaded; we dispatch on whatever the matching setInterval returned
         globalThis.clearInterval(h as Parameters<typeof globalThis.clearInterval>[0]);
     },
-    now: () => Date.now(),
+    startTimeout: (callback, ms) => {
+        const handle = globalThis.setTimeout(callback, ms);
+        return () => {
+            globalThis.clearTimeout(handle);
+        };
+    },
+    now: () => performance.now(),
 };
 
 /** The background page's console, where the stop line goes (the only log sink in the extension). */
@@ -190,81 +229,67 @@ function consoleLog(message: string): void {
     console.info(`[claude-in-safari] ${message}`); // eslint-disable-line no-console -- the background page inspector is the only log sink in the extension
 }
 
-interface GifTabState {
-    /** The recording's encoding pipeline; none before `start_recording` opened it. */
-    stream?:         GifRecordingStream
+/** Milliseconds since a recording started, from `now`, never less than the reading before. */
+class ElapsedClock {
+    readonly #now:    () => number;
+    readonly #origin: number;
+    #last = 0;
+
+    public constructor(now: () => number) {
+        this.#now = now;
+        this.#origin = now();
+    }
+
+    public read(): number {
+        this.#last = Math.max(this.#last, this.#now() - this.#origin);
+        return this.#last;
+    }
+}
+
+/** Where a recording is; see the file comment. */
+type Phase = 'recording' | 'starting' | 'stopped' | 'stopping';
+
+/** One `start_recording`'s recording of a tab. See the file comment. */
+interface Recording {
+    readonly tabId:   number
     /** The quality the recording is encoded at (`start_recording`'s `options.quality`). */
-    quality:         number
-    /**
-     * The finished GIF of a stopped recording (`undefined` inside: no frame was
-     * added), or its failure. Set when the recording stops, however it stops.
-     */
-    finished?:       Promise<Uint8Array | undefined>
-    /** Which cap ended the recording, when the connector stopped it ({@link autoStopRecording}); a fresh start clears it. */
-    autoStop?:       AutoStop
+    readonly quality: number
+    phase:            Phase
+    /** Cleared, dropped with its tab, or replaced: nothing of it acts any more, and its encoder is released. */
+    released:         boolean
+    /** The recording's time; set when its encoder is open, just before the first capture. */
+    clock?:           ElapsedClock
+    /** The recording's encoding pipeline; set once its encoder is open. */
+    stream?:          GifRecordingStream
     /** The recording's frame sizes: the GIF's, fixed by its first capture, and the last capture's. */
-    geometry:        FrameGeometry
+    geometry:         FrameGeometry
+    timer:            unknown
     /** An interval tick's capture, while it runs; the next tick is skipped until it is done. */
-    tickInFlight?:   Promise<void>
+    tickInFlight?:    Promise<void>
+    /** `start_recording`'s setup, while it runs; a concurrent `start_recording` shares it. */
+    setup?:           Promise<GifCreatorResult>
+    /** The recording's one stop, however it stopped: its finished GIF, or its failure. */
+    stop?:            Promise<FinishedGif>
+    /** The recording's duration, fixed when it stopped. */
+    durationMs?:      number
+    /** The cap that stopped the recording, or kept `stop_recording` from taking its final frame. */
+    autoStop?:        AutoStop
     /**
-     * Authoritative recording flag. Decoupled from `timer` so the start/stop
-     * guard doesn't depend on the timer-handle truthiness (e.g. tests that
-     * stub `setInterval` returning `0`, which is a perfectly valid handle on
-     * the WebExtensions service-worker globals but indistinguishable from
-     * "no timer" if you compare with `=== null`).
+     * A `stop_recording` has reported the stop. A later `stop_recording` of
+     * the same recording returns the zeroed `notStarted` envelope instead of
+     * reporting it again; the first `stop_recording` after a recording stopped
+     * by itself is the caller's only chance to learn what was captured, so it
+     * reports the real counts.
      */
-    recording:       boolean
-    /**
-     * L-EB stop-after-stop guard. Set `true` the moment `stop_recording`
-     * returns the session's frame count to a caller — whether the session
-     * ended via an explicit `stop_recording` or via an auto-stop whose counts
-     * the first `stop_recording` then reported. A SUBSEQUENT
-     * `stop_recording` against the same (still-in-map, `recording === false`)
-     * state observes this flag and returns the zeroed `notStarted` envelope
-     * instead of re-reporting the already-consumed frame count.
-     *
-     * Why a flag and not just `recording === false`: an *auto-stopped*
-     * session also has `recording === false` but its counts have NOT yet
-     * been reported — the first `stop_recording` after an auto-stop is the
-     * caller's only chance to learn what was captured, so it must return the
-     * real counts. `stoppedConsumed` separates "stopped, counts already
-     * delivered" from "stopped, counts still pending delivery".
-     *
-     * Reset to `false` by `start_recording` (a fresh session is a clean
-     * slate).
-     */
-    stoppedConsumed: boolean
-    /**
-     * Monotonic session counter. Bumped on every `start_recording` (after a
-     * teardown). Capture closures capture the session at scheduling time and
-     * only offer frames if their captured session matches `state.session` —
-     * this rejects late-arriving captures from a previous session whose
-     * promise resolved after stop/clear.
-     */
-    session:         number
-    timer:           unknown
-    startTime:       number
-    /** Cumulative ms across `start → stop` cycles before the most recent start. */
-    pausedMs:        number
-    /**
-     * Promise representing an in-flight `start_recording` call's setup
-     * (i.e. the work between `state.recording = true` and the registered
-     * `setInterval`). Concurrent `start_recording` callers MUST await this
-     * promise before short-circuiting — otherwise a Call 1 that fails at
-     * `tabs.get` and releases the slot would have already let Call 2
-     * return success based on the transiently-true `recording` flag, even
-     * though no timer was ever scheduled. Cleared once the start either
-     * fully succeeds (timer scheduled) or fails (slot released).
-     */
-    inFlightStart?:  Promise<GifCreatorResult>
+    stopReported:     boolean
 }
 
 /**
- * Per-tab state for the gif_creator. Module-singleton because a Safari
- * service-worker restart would naturally clear it; that's acceptable for a
- * "best-effort screen recorder" feature.
+ * Per-tab recordings. Module-singleton because a Safari background-page
+ * unload clears it; that's acceptable for a "best-effort screen recorder"
+ * feature.
  */
-const stateByTab = new Map<number, GifTabState>();
+const stateByTab = new Map<number, Recording>();
 
 /**
  * Hard cap on the number of distinct tabs that may have `gif_creator` state
@@ -275,30 +300,30 @@ const stateByTab = new Map<number, GifTabState>();
  * state indefinitely.
  *
  * Sixteen is generous: the model has no legitimate reason to record sixteen
- * tabs simultaneously. When the cap is reached we evict the oldest non-
- * recording entry; if every entry is actively recording the new
- * `start_recording` is rejected with an `InvalidStateError` so the caller
- * knows to stop or clear an existing slot first.
+ * tabs simultaneously. When the cap is reached we evict the oldest stopped
+ * entry; if no entry has stopped the new `start_recording` is rejected with
+ * an `InvalidStateError` so the caller knows to stop or clear an existing
+ * slot first.
  */
 export const MAX_GIF_TABS = 16;
 
-/**
- * Forget `state`'s recording: stop its timer, release its encoder and drop its
- * GIF. Bumps the session so any in-flight `captureVisibleTab` promise drops its
- * late-arriving frame.
- */
-function teardown(state: GifTabState, timerApi: GifTimerApi): void {
-    if(state.timer !== undefined) {
-        timerApi.clearInterval(state.timer);
-        state.timer = undefined;
+function clearTimer(rec: Recording, timerApi: GifTimerApi): void {
+    if(rec.timer !== undefined) {
+        timerApi.clearInterval(rec.timer);
+        rec.timer = undefined;
     }
-    state.session += 1;
-    state.recording = false;
-    state.inFlightStart = undefined;
-    state.stream?.close();
-    state.stream = undefined;
-    state.finished = undefined;
-    state.tickInFlight = undefined;
+}
+
+/** Forget `rec`: stop its timer and release its encoder and GIF. Work of it still in flight then acts on nothing. Idempotent. */
+function release(rec: Recording, timerApi: GifTimerApi): void {
+    clearTimer(rec, timerApi);
+    rec.released = true;
+    rec.stream?.close();
+}
+
+/** Whether `rec` is its tab's recording and has not been released. */
+function isLive(rec: Recording): boolean {
+    return !rec.released && stateByTab.get(rec.tabId) === rec;
 }
 
 /**
@@ -306,12 +331,11 @@ function teardown(state: GifTabState, timerApi: GifTimerApi): void {
  *
  * Bun's test runner shares module-singleton state across files within a single
  * process, so without this reset the `stateByTab` map can carry leftover
- * entries from one test file into another (notably `wire.test.ts` stubs
- * `setInterval` returning `0`, which used to confuse the start/stop guard).
+ * entries from one test file into another.
  */
 export function resetGifStateForTesting(): void {
-    for(const state of stateByTab.values()) {
-        teardown(state, defaultGifTimerApi);
+    for(const rec of stateByTab.values()) {
+        release(rec, defaultGifTimerApi);
     }
     stateByTab.clear();
 }
@@ -330,11 +354,11 @@ export function resetGifStateForTesting(): void {
  * @param timerApi - injected for tests; production uses {@link defaultGifTimerApi}
  */
 export function dropTabFromGifState(tabId: number, timerApi: GifTimerApi = defaultGifTimerApi): void {
-    const state = stateByTab.get(tabId);
-    if(state === undefined) {
+    const rec = stateByTab.get(tabId);
+    if(rec === undefined) {
         return;
     }
-    teardown(state, timerApi);
+    release(rec, timerApi);
     stateByTab.delete(tabId);
 }
 
@@ -377,25 +401,22 @@ interface GifCreatorResult {
     _gifData?:         string
     /**
      * L-05: set to `true` when `start_recording` is called against a tab that
-     * already has a recording in progress (timer already scheduled, slot
-     * already claimed). The existing recording continues uninterrupted; the
-     * call is treated as an idempotent echo so callers don't have to
-     * pre-check state. Always absent on a "fresh start" outcome.
+     * already has a recording in progress. The existing recording continues
+     * uninterrupted; the call is treated as an idempotent echo so callers
+     * don't have to pre-check state. Always absent on a "fresh start" outcome.
      */
     alreadyRecording?: boolean
     /**
-     * L-05: set to `true` when `stop_recording` is called against a tab that
-     * has no recording state at all (no `start_recording` was ever issued
-     * against this tabId, or the state was already cleared). `frameCount` and
-     * `durationMs` are both `0` in this case. Callers can distinguish "stop
-     * with frames retained" from "stop was a no-op" via this flag rather than
-     * inferring from `frameCount === 0`.
+     * L-05: set to `true` when `stop_recording` finds no recording to stop: no
+     * `start_recording` was ever issued against this tabId, the state was
+     * cleared, the start failed, or the stop was already reported.
+     * `frameCount` and `durationMs` are both `0` in this case.
      */
     notStarted?:       boolean
     /**
-     * Present on a `stop_recording` or `export` result for a recording the
-     * connector stopped by itself: the cap that did, so the caller can tell
-     * the recording ended early. Absent for a recording the caller stopped.
+     * Present on a `stop_recording` or `export` result whose GIF a cap ended:
+     * the cap, so the caller can tell the recording ended early. Absent for a
+     * recording the caller stopped with no cap involved.
      */
     stoppedBy?:        AutoStopReason
     /**
@@ -425,14 +446,19 @@ interface AutoStop {
 }
 
 /**
- * The result fields of `state`'s recording that are present only when they
- * apply: `stoppedBy` / `limit` (the connector stopped it) and `skippedFrames`.
+ * The result fields of a GIF that are present only when they apply:
+ * `stoppedBy` / `limit` (the cap that decided where the GIF ends: a frame
+ * refused for its size over `autoStop`) and `skippedFrames`.
  */
-function recordingFields(state: GifTabState | undefined): Pick<GifCreatorResult, 'limit' | 'skippedFrames' | 'stoppedBy'> {
-    const skipped = state?.stream?.stats.skipped ?? 0;
+function recordingFields(
+    finished: FinishedGif,
+    autoStop: AutoStop | undefined,
+    maxGifBytes: number
+): Pick<GifCreatorResult, 'limit' | 'skippedFrames' | 'stoppedBy'> {
+    const stop: AutoStop | undefined = finished.full ? { reason: 'max_gif_bytes', limit: maxGifBytes } : autoStop;
     return {
-        ...state?.autoStop === undefined ? {} : { stoppedBy: state.autoStop.reason, limit: state.autoStop.limit },
-        ...skipped === 0 ? {} : { skippedFrames: skipped },
+        ...stop === undefined ? {} : { stoppedBy: stop.reason, limit: stop.limit },
+        ...finished.skipped === 0 ? {} : { skippedFrames: finished.skipped },
     };
 }
 
@@ -497,61 +523,36 @@ function parseQualityOption(options: unknown): number | undefined {
 }
 
 /**
- * Attempt to evict the oldest non-recording entry from `stateByTab` to make
- * room for a new tab. Throws `InvalidStateError` when all slots are actively
- * recording (cap is full and no entry can be safely evicted).
+ * Evict the oldest stopped recording from `stateByTab` to make room for a
+ * new tab. Throws `InvalidStateError` when no recording has stopped.
  */
 function evictOldestIdle(tabId: number, timerApi: GifTimerApi): void {
-    for(const [otherTabId, otherState] of stateByTab) {
-        if(!otherState.recording) {
-            teardown(otherState, timerApi);
+    for(const [otherTabId, other] of stateByTab) {
+        if(other.phase === 'stopped') {
+            release(other, timerApi);
             stateByTab.delete(otherTabId);
             return;
         }
     }
-    // All slots are actively recording — cannot evict safely.
     throw new InvalidStateError(
         'gif_creator: too many concurrent recordings — stop or clear an existing one before starting another',
         { tabId, action: 'start_recording', limit: MAX_GIF_TABS }
     );
 }
 
-function getOrCreateState(tabId: number, timerApi: GifTimerApi): GifTabState {
-    let state = stateByTab.get(tabId);
-    if(state === undefined) {
-        // Outer-map cap: when adding a new tab would exceed MAX_GIF_TABS,
-        // evict the oldest non-recording entry first. Map iteration is
-        // insertion-ordered, so the first non-recording entry we encounter IS
-        // the oldest one. If every resident entry is still actively recording,
-        // `evictOldestIdle` throws `InvalidStateError`.
-        if(stateByTab.size >= MAX_GIF_TABS) {
-            evictOldestIdle(tabId, timerApi);
-        }
-        state = {
-            quality:         DEFAULT_GIF_QUALITY,
-            geometry:        {},
-            recording:       false,
-            stoppedConsumed: false,
-            session:         0,
-            timer:           undefined,
-            startTime:       timerApi.now(),
-            pausedMs:        0,
-        };
-        stateByTab.set(tabId, state);
-    }
-    return state;
+/**
+ * When a frame captured now is taken, ms on `rec`'s clock: never earlier than
+ * the one before, at most {@link MAX_RECORDING_MS}, and, once the recording
+ * stopped, at most its duration (a capture that finishes during the stop
+ * counts as taken when the stop was asked for).
+ */
+function captureTime(rec: Recording): number {
+    return Math.min(rec.clock?.read() ?? 0, rec.durationMs ?? MAX_RECORDING_MS);
 }
 
-function elapsedMs(state: GifTabState, timerApi: GifTimerApi): number {
-    if(state.recording) {
-        return state.pausedMs + (timerApi.now() - state.startTime);
-    }
-    return state.pausedMs;
-}
-
-/** The frames in `state`'s recording. */
-function frameCountOf(state: GifTabState | undefined): number {
-    return state?.stream?.frameCount ?? 0;
+/** The recording's duration: fixed once it stopped, else the time so far (at most {@link MAX_RECORDING_MS}). */
+function recordingTime(rec: Recording): number {
+    return captureTime(rec);
 }
 
 interface GifCreatorDeps {
@@ -617,46 +618,36 @@ export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) 
 }
 
 /**
- * Returns true if `state` is no longer the authoritative entry for `tabId` in
- * the map, OR has been mutated to a different session, OR has been flipped
- * out of the recording flag. Used after every await in `startRecording` /
- * `stopRecording` to detect a concurrent `clear` / `stop` / fresh `start` that
- * orphaned this code path's captured `state` reference.
+ * `work`, or a failure naming `phase` when it has not settled within
+ * {@link GIF_BROWSER_WAIT_TIMEOUT_MS}. What `work` gives after that is
+ * ignored.
  */
-function isStateSuperseded(tabId: number, state: GifTabState, session: number): boolean {
-    return stateByTab.get(tabId) !== state || state.session !== session || !state.recording;
-}
-
-/**
- * Build the stop_recording-shaped result for a superseded path. Reports
- * counts from the live entry (if any) so the caller sees the post-clear state
- * truthfully rather than from our orphaned `state`.
- *
- * Used only by `stopRecording` for the "concurrent clear/start replaced our
- * slot during the final-frame capture" recovery path. Stop is idempotent —
- * the caller asked for the timer to stop and (whoever owns the slot now) it
- * is in a stopped-or-restarted state, so reporting success is correct.
- *
- * NOT used by `startRecording`: a superseded start MUST throw rather than
- * return a success-shaped envelope, because the caller needs to know the
- * recording they just requested was canceled.
- */
-function supersededStopResult(tabId: number, timerApi: GifTimerApi): GifCreatorResult {
-    const live = stateByTab.get(tabId);
-    return {
-        tabId,
-        action:     'stop_recording',
-        frameCount: frameCountOf(live),
-        durationMs: live === undefined ? 0 : elapsedMs(live, timerApi),
-        ...recordingFields(live),
-    };
+async function within<T>(timerApi: GifTimerApi, work: Promise<T>, phase: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        const cancel = timerApi.startTimeout(() => {
+            reject(new InternalError(
+                `gif_creator: the browser did not answer within ${(GIF_BROWSER_WAIT_TIMEOUT_MS / 1000).toString()} s while the recording tried to ${phase}`,
+                { tool: 'gif_creator', phase, timeoutMs: GIF_BROWSER_WAIT_TIMEOUT_MS }
+            ));
+        }, GIF_BROWSER_WAIT_TIMEOUT_MS);
+        work
+            .then((value) => {
+                cancel();
+                resolve(value);
+                return undefined;
+            })
+            .catch((err: unknown) => {
+                cancel();
+                reject(err instanceof Error ? err : new Error(String(err)));
+            });
+    });
 }
 
 /**
  * Standard error thrown when a `start_recording` is canceled mid-call by a
- * concurrent `clear()` or replacement `start_recording` that bumped the
- * session or removed the map entry. Distinct error type so the caller can
- * either retry (the recorder slot is now free) or surface a UI message.
+ * concurrent `clear()` (or the tab's state being dropped). Distinct error
+ * type so the caller can either retry (the recorder slot is now free) or
+ * surface a UI message.
  */
 function startRecordingCanceledError(tabId: number): InvalidStateError {
     return new InvalidStateError(
@@ -665,293 +656,264 @@ function startRecordingCanceledError(tabId: number): InvalidStateError {
     );
 }
 
-/** Log what the recording of `tabId` did, once it is finished (or failed). */
-function logFinished(stream: GifRecordingStream, tabId: number, outcome: string, log: (message: string) => void): void {
+/** Throw the cancellation unless `rec` is still its tab's recording. */
+function ensureLive(rec: Recording): void {
+    if(!isLive(rec)) {
+        throw startRecordingCanceledError(rec.tabId);
+    }
+}
+
+/** Log what the recording of `tabId` did, once it is finished (or failed); `gifBytes` is the finished GIF's length. */
+function logFinished(stream: GifRecordingStream, tabId: number, outcome: string, gifBytes: number, log: (message: string) => void): void {
     const s = stream.stats;
     log(
         `gif_creator: the recording of tab ${tabId.toString()} ${outcome}: ${s.captures.toString()} captures, `
         + `${s.decoded.toString()} decoded, ${s.identical.toString()} byte-identical to the one before (not decoded), `
         + `${s.folded.toString()} identical after decoding (folded by the encoder), ${s.localPalettes.toString()} local palettes, `
-        + `${s.skipped.toString()} skipped (queue full), GIF ${s.gifBytes.toString()} bytes; ${stream.decodePath}`
+        + `${s.skipped.toString()} skipped (queue full), GIF ${gifBytes.toString()} bytes; ${stream.decodePath}`
     );
 }
 
-/**
- * Finish `state`'s recording (it has stopped, however it stopped): wait for the
- * encoder to add every capture, keep the finished GIF in `state.finished`,
- * release the encoder, and log what the recording did.
- */
-function finishRecording(tabId: number, state: GifTabState, record: RecordDeps): void {
-    const { stream } = state;
-    if(stream === undefined || state.finished !== undefined) {
-        return;
-    }
-    const finished = stream.finish().finally(() => {
-        stream.close();
-    });
-    state.finished = finished;
-    finished
-        .then(gif => (gif === undefined ? 'ended with no frames' : 'is finished'))
-        .catch((err: unknown) => `failed (${err instanceof Error ? err.message : String(err)})`)
-        .then((outcome) => {
-            logFinished(stream, tabId, outcome, record.log);
-            return undefined;
-        })
-        .catch(swallow);
-}
-
-/** Stop `state`'s timer and book the elapsed time, leaving its counts for `stop_recording`; nothing when it is not recording. */
-function haltRecording(state: GifTabState, timerApi: GifTimerApi): void {
-    if(!state.recording) {
-        return;
-    }
-    if(state.timer !== undefined) {
-        timerApi.clearInterval(state.timer);
-        state.timer = undefined;
-    }
-    state.pausedMs += timerApi.now() - state.startTime;
-    state.recording = false;
-}
-
-/**
- * Bounded-recording fallout: tear down the active timer, flip the recording
- * flag to false, remember which cap `stop` was (the results of
- * `stop_recording` and `export` report it), book the elapsed wall-clock time
- * into `pausedMs` so the post-stop result reports an honest `durationMs`, and
- * finish the GIF.
- *
- * Safe to call from inside the interval callback: we don't bump
- * `state.session` here because the recording is being implicitly stopped
- * (its GIF is kept, not orphaned). A subsequent `stop_recording` call sees
- * `state.recording === false` and short-circuits the timer-cleanup +
- * final-capture path, returning the recording's counts.
- */
-function autoStopRecording(tabId: number, state: GifTabState, record: RecordDeps, stop: AutoStop): void {
-    haltRecording(state, record.timer);
-    state.autoStop = stop;
-    finishRecording(tabId, state, record);
-}
-
-async function startRecording(params: GifCreatorParams, record: RecordDeps): Promise<GifCreatorResult> {
-    const timerApi = record.timer;
-    const state = getOrCreateState(params.tabId, timerApi);
-    if(state.recording) {
-        // Race fix: if the slot was claimed but setup is still in flight
-        // (`inFlightStart` defined), attach to the in-flight promise instead
-        // of returning a transiently-true `recording` flag that may be
-        // released if `tabs.get` rejects. Otherwise the recording is fully
-        // running and a same-state echo is correct.
-        if(state.inFlightStart !== undefined) {
-            return state.inFlightStart;
-        }
-        // L-05 double-start: already recording — return current state without
-        // restarting, with `alreadyRecording: true` so the caller can
-        // distinguish "I just started a new recording" from "I called start
-        // against a tab that was already recording". Counts/timestamps reflect
-        // the pre-existing session's state, which is what the caller cares
-        // about (since their start is idempotent against that session).
-        return {
-            tabId:            params.tabId,
-            action:           'start_recording',
-            frameCount:       frameCountOf(state),
-            durationMs:       elapsedMs(state, timerApi),
-            alreadyRecording: true,
-        };
-    }
-    // Each fresh `start_recording` is a clean slate. If we're here we know
-    // `state.recording === false` — either the prior session was stopped
-    // explicitly (`stop_recording`) or it auto-stopped at a cap. In either
-    // case the prior GIF and pausedMs belong to a *different* recording.
-    // Reset before bumping the session so the post-bump invariant ("session N
-    // owns nothing") holds. Callers that want the prior recording must call
-    // `export` BEFORE calling `start_recording` again.
-    teardown(state, timerApi);
-    state.autoStop = undefined;
-    state.geometry = {};
-    state.pausedMs = 0;
-    state.quality = params.quality ?? DEFAULT_GIF_QUALITY;
-    // L-EB: a fresh session has not yet been stopped-and-consumed, so clear
-    // the flag the previous session may have left set. Without this, the
-    // very first `stop_recording` of the NEW session would see a stale
-    // `stoppedConsumed === true` and wrongly return the zeroed `notStarted`
-    // envelope instead of the new session's real frame count.
-    state.stoppedConsumed = false;
-    // Claim the recording slot BEFORE the await so a concurrent
-    // `start_recording` call can't slip into the await window and start a
-    // second interval. `teardown` bumped the session counter so any in-flight
-    // captures from a previous session that resolve after this point are
-    // rejected.
-    state.recording = true;
-    const session = state.session;
-    // Expose this start's setup-promise to concurrent callers. They
-    // short-circuit by awaiting `inFlightStart` instead of reading
-    // `state.recording` directly, so a `tabs.get` rejection that releases the
-    // slot also propagates the rejection to every caller.
-    const startPromise = startRecordingInner(params, record, state, session);
-    state.inFlightStart = startPromise;
-    try {
-        return await startPromise;
-    } finally {
-        // Always clear the in-flight pointer when this attempt is done —
-        // either we succeeded (timer registered, recording is real) or we
-        // failed (slot released, future calls should retry from scratch).
-        // Guard against the rare case where another start has already
-        // overwritten `inFlightStart`; only clear our own.
-        if(state.inFlightStart === startPromise) {
-            state.inFlightStart = undefined;
-        }
-    }
-}
-
-/** Release the slot `state` claimed for `session`, unless a concurrent clear/stop/start already took it. */
-function releaseSlot(params: GifCreatorParams, state: GifTabState, session: number): void {
-    if(!isStateSuperseded(params.tabId, state, session)) {
-        state.recording = false;
-    }
-}
-
-/**
- * Open the recording's encoder (a `gif-worker.js` Worker) and its stream. A
- * missing or broken encoder bundle fails `start_recording` (`not_supported`).
- */
-async function openStream(params: GifCreatorParams, record: RecordDeps, state: GifTabState, session: number): Promise<GifRecordingStream> {
-    const encoderSession = await record.encoder.open({ quality: state.quality, maxBytes: record.maxGifBytes });
-    const owned = (): boolean => !isStateSuperseded(params.tabId, state, session);
-    return new GifRecordingStream({
-        session:        encoderSession,
-        frames:         record.frames,
-        originMs:       record.timer.now(),
-        lastFrameMs:    CAPTURE_INTERVAL_MS,
-        maxQueuedBytes: record.maxQueuedBytes,
-        onFull:         () => {
-            const stop: AutoStop = { reason: 'max_gif_bytes', limit: record.maxGifBytes };
-            if(owned()) {
-                autoStopRecording(params.tabId, state, record, stop);
-            } else if(stateByTab.get(params.tabId) === state && state.stream?.full === true) {
-                // A frame still queued when the caller stopped the recording did
-                // not fit: the GIF ends early all the same, so the results say so.
-                state.autoStop ??= stop;
-            }
-        },
-        onFailure: () => {
-            if(owned()) {
-                haltRecording(state, record.timer);
-                finishRecording(params.tabId, state, record);
-            }
-        },
-    });
-}
-
-async function startRecordingInner(
-    params: GifCreatorParams,
-    record: RecordDeps,
-    state: GifTabState,
-    session: number
-): Promise<GifCreatorResult> {
-    const timerApi = record.timer;
-    // Check the tab exists and start the encoder before claiming success: a
-    // missing tab is a `tab_not_found` error, not a recording that never
-    // captures a frame, and a recording that cannot be encoded is
-    // `not_supported`.
-    let stream: GifRecordingStream;
-    try {
-        await requireTab(record.browser.tabs, 'gif_creator', params.tabId);
-        stream = await openStream(params, record, state, session);
-    } catch (err) {
-        // Release the slot we claimed pre-await before propagating, but only
-        // if we still own it (a concurrent clear/stop may have already torn
-        // it down — leave their teardown intact).
-        releaseSlot(params, state, session);
-        throw err;
-    }
-    // The state may have been torn down (clear deletes the entry; stop or
-    // a fresh start bumps the session). If we no longer own the slot, abort
-    // the schedule entirely and release the encoder we just started — we must
-    // NOT register an interval that would otherwise tick forever against an
-    // orphaned `state` reference.
-    //
-    // THROW (not a success-shaped result): the caller asked us to start a
-    // recording. We did not.
-    if(isStateSuperseded(params.tabId, state, session)) {
-        stream.close();
-        throw startRecordingCanceledError(params.tabId);
-    }
-    state.stream = stream;
-    state.startTime = timerApi.now();
-    // Capture the initial frame (before the first interval tick fires) so the
-    // GIF reflects the page's pre-action state. The schema description for
-    // `gif_creator` documents this contract: "When starting recording, take a
-    // screenshot immediately after to capture the initial state as the first
-    // frame." A failure here (or the tab not being active in its window) is
-    // non-fatal — the recording still starts; the interval below will retry.
-    await captureFrame(record, params.tabId, state, session).catch(swallow);
-    // Final ownership check before scheduling: a concurrent clear/stop
-    // during the captureVisibleTab await could have orphaned this `state`
-    // reference. If so, bail out — we MUST NOT call `setInterval` with a
-    // closure over an orphaned state, since nobody would clear that
-    // interval and `captureVisibleTab` would keep firing every 200ms
-    // forever (the in-callback session check only prevents offers, not the
-    // capture itself).
-    if(isStateSuperseded(params.tabId, state, session)) {
-        throw startRecordingCanceledError(params.tabId);
-    }
-    state.timer = timerApi.setInterval(() => {
-        captureTick(params.tabId, record, state, session);
-    }, CAPTURE_INTERVAL_MS);
-    return {
-        tabId:      params.tabId,
-        action:     'start_recording',
-        frameCount: frameCountOf(state),
-        durationMs: elapsedMs(state, timerApi),
-    };
-}
-
-/** A rejection handler for best-effort captures: a failed capture is a skipped frame. */
+/** A rejection handler for best-effort waits: a failed or late capture is a skipped frame. */
 function swallow(err: unknown): void {
     const _skipped = err;
 }
 
 /**
- * The cap the recording of `state` has reached ({@link MAX_FRAMES},
- * {@link MAX_RECORDING_MS}) with its value, if any. The GIF size cap is the
- * encoder's (it stops the recording when it refuses a frame).
+ * The cap `rec` has reached, if any: a frame refused for the GIF's size,
+ * {@link MAX_FRAMES} or {@link MAX_RECORDING_MS}.
  */
-function reachedCap(state: GifTabState, timerApi: GifTimerApi): AutoStop | undefined {
-    if(frameCountOf(state) >= MAX_FRAMES) {
+function reachedCap(rec: Recording, maxGifBytes: number): AutoStop | undefined {
+    const { stream } = rec;
+    if(stream?.full === true) {
+        return { reason: 'max_gif_bytes', limit: maxGifBytes };
+    }
+    if((stream?.frameCount ?? 0) >= MAX_FRAMES) {
         return { reason: 'max_frames', limit: MAX_FRAMES };
     }
-    return timerApi.now() - state.startTime >= MAX_RECORDING_MS ? { reason: 'max_duration', limit: MAX_RECORDING_MS } : undefined;
+    return (rec.clock?.read() ?? 0) >= MAX_RECORDING_MS ? { reason: 'max_duration', limit: MAX_RECORDING_MS } : undefined;
 }
 
 /**
- * One interval tick of the recording `session` of `tabId`: auto-stop at a
- * cap, else capture a frame, unless the previous tick's capture is still
- * running (then this tick is skipped).
+ * Stop `rec`, once: a later call gets the same stop. At once, before any
+ * wait, it leaves `recording` (no tick captures any more), its timer is
+ * cleared and its duration fixed; `cap` is the cap that stopped it. Then the
+ * stop waits (bounded) for the capture in progress, takes the final frame when
+ * `final` and no cap withholds it, and finishes the GIF, sealing the stream.
  */
-function captureTick(tabId: number, record: RecordDeps, state: GifTabState, session: number): void {
-    // Stop the recording before issuing another capture if a cap has been
-    // reached. Done at the top of the tick (not after the capture resolves)
-    // so we don't waste a round-trip to the browser when we're already going
-    // to drop the result.
-    if(isStateSuperseded(tabId, state, session)) {
+async function beginStop(rec: Recording, record: RecordDeps, cap: AutoStop | undefined, final: boolean): Promise<FinishedGif> {
+    if(rec.stop !== undefined) {
+        return rec.stop;
+    }
+    rec.phase = 'stopping';
+    clearTimer(rec, record.timer);
+    rec.durationMs = recordingTime(rec);
+    rec.autoStop = cap;
+    const stop = finishStop(rec, record, final);
+    rec.stop = stop;
+    stop.catch(swallow);
+    return stop;
+}
+
+/** What a stop of a recording with no encoder finishes with: nothing. */
+const NOTHING_FINISHED: FinishedGif = { gif: undefined, frameCount: 0, endMs: 0, identical: 0, skipped: 0, full: false };
+
+/** The rest of {@link beginStop}, after the recording left `recording`. */
+async function finishStop(rec: Recording, record: RecordDeps, final: boolean): Promise<FinishedGif> {
+    const { stream } = rec;
+    if(stream === undefined) {
+        rec.phase = 'stopped';
+        return NOTHING_FINISHED;
+    }
+    if(rec.tickInFlight !== undefined) {
+        await within(record.timer, rec.tickInFlight, 'finish the capture in progress').catch(swallow);
+    }
+    // A capture still in progress past its deadline is one too many: no final frame beside it.
+    if(final && !rec.released && rec.tickInFlight === undefined) {
+        // The final frame is a frame like any other: not past a cap.
+        const cap = reachedCap(rec, record.maxGifBytes);
+        if(cap === undefined) {
+            await within(record.timer, captureFrame(rec, record), 'capture the final frame').catch(swallow);
+        } else {
+            rec.autoStop ??= cap;
+        }
+    }
+    let outcome = 'ended with no frames';
+    let gifBytes = 0;
+    try {
+        const finished = await stream.finish(true);
+        if(finished.gif !== undefined) {
+            outcome = 'is finished';
+            gifBytes = finished.gif.byteLength;
+        }
+        return finished;
+    } catch (err) {
+        outcome = `failed (${err instanceof Error ? err.message : String(err)})`;
+        throw err;
+    } finally {
+        stream.close();
+        markStopped(rec);
+        logFinished(stream, rec.tabId, outcome, gifBytes, record.log);
+    }
+}
+
+/** `rec`'s stop is over. Only its one stop moves it on from `stopping`, so nothing else writes this meanwhile. */
+function markStopped(rec: Recording): void {
+    rec.phase = 'stopped';
+}
+
+/** The result of a `stop_recording` with no recording to stop. */
+function notStartedResult(tabId: number): GifCreatorResult {
+    return { tabId, action: 'stop_recording', frameCount: 0, durationMs: 0, notStarted: true };
+}
+
+async function startRecording(params: GifCreatorParams, record: RecordDeps): Promise<GifCreatorResult> {
+    const current = stateByTab.get(params.tabId);
+    if(current?.phase === 'stopping') {
+        // Setup and stop of a tab run one after the other: wait for the stop, then look again.
+        await current.stop?.catch(swallow);
+        return startRecording(params, record);
+    }
+    if(current?.phase === 'starting' && current.setup !== undefined) {
+        // A start in progress: its outcome, success or failure, is this call's too.
+        return current.setup;
+    }
+    if(current?.phase === 'recording') {
+        // L-05 double-start: the recording goes on; the echo says so.
+        return {
+            tabId:            params.tabId,
+            action:           'start_recording',
+            frameCount:       current.stream?.frameCount ?? 0,
+            durationMs:       recordingTime(current),
+            alreadyRecording: true,
+        };
+    }
+    // A clean slate: the tab's stopped recording, and its GIF, go.
+    if(current === undefined) {
+        if(stateByTab.size >= MAX_GIF_TABS) {
+            evictOldestIdle(params.tabId, record.timer);
+        }
+    } else {
+        release(current, record.timer);
+        stateByTab.delete(params.tabId);
+    }
+    const rec: Recording = {
+        tabId:        params.tabId,
+        quality:      params.quality ?? DEFAULT_GIF_QUALITY,
+        phase:        'starting',
+        released:     false,
+        geometry:     {},
+        timer:        undefined,
+        stopReported: false,
+    };
+    stateByTab.set(params.tabId, rec);
+    const setup = setUp(rec, record);
+    rec.setup = setup;
+    try {
+        return await setup;
+    } finally {
+        rec.setup = undefined;
+    }
+}
+
+/** Open the recording's encoder (a `gif-worker.js` Worker) and its stream. A missing or broken encoder bundle fails `start_recording` (`not_supported`). */
+async function openStream(rec: Recording, record: RecordDeps): Promise<GifRecordingStream> {
+    const session = await record.encoder.open({ quality: rec.quality, maxBytes: record.maxGifBytes });
+    return new GifRecordingStream({
+        session,
+        frames:         record.frames,
+        lastFrameMs:    CAPTURE_INTERVAL_MS,
+        maxEndMs:       MAX_RECORDING_MS,
+        maxQueuedBytes: record.maxQueuedBytes,
+        within:         async (work, phase) => within(record.timer, work, phase),
+        onFull:         () => {
+            if(rec.phase === 'recording') {
+                beginStop(rec, record, { reason: 'max_gif_bytes', limit: record.maxGifBytes }, false).catch(swallow);
+            }
+        },
+        onFailure: () => {
+            // A failure during setup fails the start (`setUp` checks); later, it stops the recording.
+            if(rec.phase === 'recording') {
+                beginStop(rec, record, undefined, false).catch(swallow);
+            }
+        },
+    });
+}
+
+/**
+ * `start_recording`'s setup of `rec`: check the tab, open the encoder, take
+ * the first frame (best effort: a capture that fails or is not of the active
+ * tab leaves the recording without it), and start the timer. A start that
+ * fails, or that a concurrent `clear` cancels, leaves nothing behind.
+ */
+async function setUp(rec: Recording, record: RecordDeps): Promise<GifCreatorResult> {
+    try {
+        await within(record.timer, requireTab(record.browser.tabs, 'gif_creator', rec.tabId), 'check that the tab exists');
+        ensureLive(rec);
+        const stream = await openStream(rec, record);
+        if(!isLive(rec)) {
+            stream.close();
+            throw startRecordingCanceledError(rec.tabId);
+        }
+        rec.stream = stream;
+        rec.clock = new ElapsedClock(() => record.timer.now());
+        await within(record.timer, startCapture(rec, record), 'capture the first frame').catch(swallow);
+        ensureLive(rec);
+        if(stream.failure !== undefined) {
+            throw stream.failure;
+        }
+        rec.phase = 'recording';
+        rec.timer = record.timer.setInterval(() => {
+            captureTick(rec, record);
+        }, CAPTURE_INTERVAL_MS);
+        return {
+            tabId:      rec.tabId,
+            action:     'start_recording',
+            frameCount: stream.frameCount,
+            durationMs: recordingTime(rec),
+        };
+    } catch (err) {
+        if(isLive(rec)) {
+            stateByTab.delete(rec.tabId);
+        }
+        release(rec, record.timer);
+        throw err;
+    }
+}
+
+/**
+ * One interval tick of `rec`: stop it at a cap or after a failure, else
+ * capture a frame, unless the previous tick's capture is still running (then
+ * this tick is skipped).
+ */
+function captureTick(rec: Recording, record: RecordDeps): void {
+    if(rec.phase !== 'recording' || rec.released) {
         return;
     }
-    const stop = reachedCap(state, record.timer);
-    if(stop !== undefined) {
-        autoStopRecording(tabId, state, record, stop);
+    const cap = reachedCap(rec, record.maxGifBytes);
+    if(cap !== undefined || rec.stream?.failure !== undefined) {
+        beginStop(rec, record, cap, false).catch(swallow);
         return;
     }
-    if(state.tickInFlight !== undefined) {
-        return;
+    if(rec.tickInFlight === undefined) {
+        startCapture(rec, record).catch(swallow);
     }
+}
+
+/**
+ * Capture a frame of `rec` ({@link captureFrame}) as its capture in progress
+ * (`tickInFlight`, cleared when it is done), so captures never overlap, even
+ * one that outlived a caller's deadline.
+ */
+function startCapture(rec: Recording, record: RecordDeps): Promise<void> {
     const tick = { done: Promise.resolve() };
-    tick.done = captureFrame(record, tabId, state, session).catch(swallow).finally(() => {
-        // Only this tick's own pointer: a later recording of the tab may have started its own.
-        if(state.tickInFlight === tick.done) {
-            state.tickInFlight = undefined;
+    tick.done = captureFrame(rec, record).catch(swallow).finally(() => {
+        if(rec.tickInFlight === tick.done) {
+            rec.tickInFlight = undefined;
         }
     });
-    state.tickInFlight = tick.done;
+    rec.tickInFlight = tick.done;
+    return tick.done;
 }
 
 /**
@@ -959,28 +921,29 @@ function captureTick(tabId: number, record: RecordDeps, state: GifTabState, sess
  * active (or `tabs.get` reports no window). One `tabs.get` call; a missing tab
  * rejects (`tab_not_found`, through the shared probe).
  */
-async function activeWindowOf(browser: CaptureBrowserApi, tabId: number): Promise<number | undefined> {
-    const tab = await requireTab(browser.tabs, 'gif_creator', tabId);
+async function activeWindowOf(record: RecordDeps, tabId: number): Promise<number | undefined> {
+    const probe: Promise<{ windowId?: number, active?: boolean }> = requireTab(record.browser.tabs, 'gif_creator', tabId);
+    const tab = await within(record.timer, probe, 'check the tab');
     return tab.active === true && typeof tab.windowId === 'number' ? tab.windowId : undefined;
 }
 
 /**
- * Capture one frame of `tabId` (a PNG data URL) and the time it was taken, or
- * `undefined` when the frame must be skipped because the tab is not the
+ * Capture one frame of `rec`'s tab (a PNG data URL) and the time it was taken,
+ * or `undefined` when the frame must be skipped because the tab is not the
  * active tab of its window. `captureVisibleTab` captures whichever tab is
  * active in the window, so the tab is checked just before the capture and
- * again just after it (same window, still active): a frame of another tab is
- * never returned. Never activates the tab. Rejects when `tabs.get` or the
- * capture rejects (the callers treat that as a skipped frame too).
+ * again just after it (same window, still active). Never activates the tab.
+ * Rejects when a check or the capture rejects or does not answer in time (the
+ * callers treat that as a skipped frame too).
  */
-async function captureTabFrame(record: RecordDeps, tabId: number): Promise<Capture | undefined> {
-    const windowId = await activeWindowOf(record.browser, tabId);
+async function captureTabFrame(rec: Recording, record: RecordDeps): Promise<Capture | undefined> {
+    const windowId = await activeWindowOf(record, rec.tabId);
     if(windowId === undefined) {
         return undefined;
     }
-    const dataUrl = await record.browser.tabs.captureVisibleTab(windowId, { format: 'png' });
-    const at = record.timer.now();
-    return await activeWindowOf(record.browser, tabId) === windowId ? { dataUrl, at } : undefined;
+    const dataUrl = await within(record.timer, record.browser.tabs.captureVisibleTab(windowId, { format: 'png' }), 'capture the tab');
+    const at = captureTime(rec);
+    return await activeWindowOf(record, rec.tabId) === windowId ? { dataUrl, at } : undefined;
 }
 
 /**
@@ -990,121 +953,74 @@ async function captureTabFrame(record: RecordDeps, tabId: number): Promise<Captu
  * capture's pixel size differs from the one before it). A capture whose size
  * cannot be read from its PNG header is no frame (the rejection skips it).
  */
-async function prepareCapture(record: RecordDeps, tabId: number, geometry: FrameGeometry, capture: Capture): Promise<PreparedCapture> {
+async function prepareCapture(rec: Recording, record: RecordDeps, capture: Capture): Promise<PreparedCapture> {
     const size = pngDataUrlSize(capture.dataUrl);
     if(size === undefined) {
         throw new InternalError('gif_creator: a capture is not a PNG whose size can be read', { tool: 'gif_creator', action: 'capture' });
     }
-    const target = await planFrameSize(geometry, size, () => readTabViewportSize(record.browser, tabId, 'gif_creator'));
-    const png = await record.frames.keep(capture.dataUrl);
+    const readViewport = async (): Promise<Awaited<ReturnType<typeof readTabViewportSize>>> => {
+        try {
+            return await within(record.timer, readTabViewportSize(record.browser, rec.tabId, 'gif_creator'), 'read the viewport size');
+        } catch{
+            // A viewport size that did not come in time is one that cannot be read: the capture is used at its own size.
+            return undefined;
+        }
+    };
+    const target = await planFrameSize(rec.geometry, size, readViewport);
+    const png = await within(record.timer, record.frames.keep(capture.dataUrl), 'turn a capture into bytes');
     const fit = target ?? size;
-    return { image: { png, size, fit }, gif: geometry.gif ?? fit };
+    return { image: { png, size, fit }, gif: rec.geometry.gif ?? fit };
 }
 
-/**
- * Capture one frame of `tabId` ({@link captureTabFrame}) and offer it to the
- * recording's stream, if the recording `session` still owns `state` then.
- */
-async function captureFrame(record: RecordDeps, tabId: number, state: GifTabState, session: number): Promise<void> {
-    const capture = await captureTabFrame(record, tabId);
-    const { stream } = state;
-    if(capture === undefined || stream === undefined || isStateSuperseded(tabId, state, session)) {
+/** Capture one frame of `rec`'s tab ({@link captureTabFrame}) and offer it to its stream, unless `rec` was released meanwhile. */
+async function captureFrame(rec: Recording, record: RecordDeps): Promise<void> {
+    const capture = await captureTabFrame(rec, record);
+    const { stream } = rec;
+    if(capture === undefined || stream === undefined || rec.released) {
         return;
     }
-    await stream.offer(capture, async () => prepareCapture(record, tabId, state.geometry, capture));
+    await stream.offer(capture, async () => prepareCapture(rec, record, capture));
 }
 
 async function stopRecording(params: GifCreatorParams, record: RecordDeps): Promise<GifCreatorResult> {
-    const timerApi = record.timer;
-    const state = stateByTab.get(params.tabId);
-    // L-05 stop-without-start: no recording state at all for this tabId.
-    // L-EB stop-after-stop: state exists, isn't recording, AND a prior
-    // `stop_recording` already delivered its frame count to a caller
-    // (`stoppedConsumed === true`). In both cases the call is a no-op —
-    // re-reporting the cached frameCount / durationMs would lie to the
-    // caller (it implies a successful stop just happened). Surface the
-    // no-op explicitly via `notStarted: true` with zeroed counts so callers
-    // can tell a real stop from a redundant one.
-    //
-    // The deliberately-NOT-covered case: an *auto-stopped* session
-    // (`recording === false` but `stoppedConsumed === false`). Its counts
-    // have never been reported, so the first `stop_recording` after an
-    // auto-stop still falls through to the success path below and returns
-    // the real counts — that's the caller's only channel to learn what the
-    // auto-stop captured. The success path then sets `stoppedConsumed` so
-    // the SECOND stop becomes the L-EB no-op.
-    if(state === undefined || (!state.recording && state.stoppedConsumed)) {
+    const rec = stateByTab.get(params.tabId);
+    // L-05 stop-without-start, and L-EB stop-after-stop: no recording, or its
+    // stop was already reported. Re-reporting the counts would imply a stop
+    // just happened, so the no-op says so with `notStarted: true`.
+    if(rec === undefined || rec.stopReported) {
+        return notStartedResult(params.tabId);
+    }
+    if(rec.phase === 'starting') {
+        // Setup and stop run one after the other. A start that failed or was
+        // cancelled left no recording of its own to stop.
+        await rec.setup?.catch(swallow);
+        if(!isLive(rec)) {
+            return notStartedResult(params.tabId);
+        }
+    }
+    // From here on only `rec` is read or changed: a recording that replaces
+    // it meanwhile is another recording's business.
+    try {
+        const finished = await beginStop(rec, record, undefined, true);
         return {
             tabId:      params.tabId,
             action:     'stop_recording',
-            frameCount: 0,
-            durationMs: 0,
-            notStarted: true,
+            frameCount: finished.frameCount,
+            durationMs: rec.durationMs ?? 0,
+            ...recordingFields(finished, rec.autoStop, record.maxGifBytes),
         };
+    } finally {
+        rec.stopReported = true;
     }
-    if(state.recording) {
-        if(state.timer !== undefined) {
-            timerApi.clearInterval(state.timer);
-            state.timer = undefined;
-        }
-        // Let a tick's capture that is still running end first, so the frames
-        // reach the encoder in capture order.
-        await state.tickInFlight;
-        // Capture the final frame BEFORE the session bump and `recording`
-        // flip so a successful capture lands in the just-stopped session. The
-        // schema description for `gif_creator` documents this contract:
-        // "When stopping recording, take a screenshot immediately before to
-        // capture the final state as the last frame."
-        if(!isStateSuperseded(params.tabId, state, state.session)) {
-            await captureFrame(record, params.tabId, state, state.session).catch(swallow);
-        }
-        // If a concurrent clear/start replaced or deleted our slot during
-        // the final capture, our work is already done — return what the
-        // replacement (if any) reports. We must NOT flip state on the orphaned
-        // `state`.
-        if(stateByTab.get(params.tabId) !== state) {
-            return supersededStopResult(params.tabId, timerApi);
-        }
-        // An auto-stop during the final capture has already halted it.
-        haltRecording(state, timerApi);
-        // Bump the session so any in-flight captureVisibleTab promises from
-        // the just-stopped session can't offer late frames.
-        state.session += 1;
-        finishRecording(params.tabId, state, record);
-    }
-    // Reached when EITHER this call performed the explicit stop above OR
-    // the session was already auto-stopped (recording was false but
-    // stoppedConsumed was false). Mark the counts as consumed so a
-    // subsequent `stop_recording` takes the L-EB no-op branch above.
-    state.stoppedConsumed = true;
-    // Every capture reaches the encoder and the GIF is finished before the
-    // counts are reported; a failure of the encoder is reported here, unless
-    // a concurrent clear/start released the encoder while it finished.
-    const { finished } = state;
-    try {
-        await finished;
-    } catch (err) {
-        if(state.finished === finished && stateByTab.get(params.tabId) === state) {
-            throw err;
-        }
-        return supersededStopResult(params.tabId, timerApi);
-    }
-    return {
-        tabId:      params.tabId,
-        action:     'stop_recording',
-        frameCount: frameCountOf(state),
-        durationMs: elapsedMs(state, timerApi),
-        ...recordingFields(state),
-    };
 }
 
 /** The `note` of an `export` that asked for another quality than the recording's, else nothing. */
-function qualityNote(params: GifCreatorParams, state: GifTabState): Pick<GifCreatorResult, 'note'> {
-    if(params.quality === undefined || speedForQuality(params.quality) === speedForQuality(state.quality)) {
+function qualityNote(params: GifCreatorParams, rec: Recording): Pick<GifCreatorResult, 'note'> {
+    if(params.quality === undefined || speedForQuality(params.quality) === speedForQuality(rec.quality)) {
         return {};
     }
     return {
-        note: `options.quality is fixed when the recording starts (start_recording's options); this GIF was encoded at quality ${speedForQuality(state.quality).toString()}.`,
+        note: `options.quality is fixed when the recording starts (start_recording's options); this GIF was encoded at quality ${speedForQuality(rec.quality).toString()}.`,
     };
 }
 
@@ -1121,13 +1037,24 @@ function noFramesError(tabId: number): InvalidStateError {
     );
 }
 
+/** `rec`'s GIF for `export`, its duration, and the cap to report: the finished one of a stopped recording, else a snapshot of the running one. */
+async function gifToExport(rec: Recording, stream: GifRecordingStream): Promise<{ finished: FinishedGif, durationMs: number, autoStop: AutoStop | undefined }> {
+    if(rec.stop === undefined) {
+        // The counts and the duration are those of the moment the GIF is asked for, as the GIF is.
+        const durationMs = recordingTime(rec);
+        return { finished: await stream.finish(false), durationMs, autoStop: undefined };
+    }
+    const finished = await rec.stop;
+    return { finished, durationMs: rec.durationMs ?? 0, autoStop: rec.autoStop };
+}
+
 /**
  * Hand over the recording's GIF and (unless `download === false`) its bytes to
  * the app in `_gifData` (base64) for the app to save. The GIF is the finished
  * one of a stopped recording (no encoding: a second export, or one with
  * `download: false`, hands over the same bytes), or, for a recording still
  * running, the GIF of the captures so far, once the encoder has added them
- * (the recording goes on).
+ * (the recording goes on), with the counts and duration of that moment.
  *
  * Failure modes, all typed:
  *   - no recording, or no frame in it → `InvalidStateError`.
@@ -1139,23 +1066,24 @@ function noFramesError(tabId: number): InvalidStateError {
  * `_gifData`.
  */
 async function exportRecording(params: GifCreatorParams, record: RecordDeps): Promise<GifCreatorResult> {
-    const state = stateByTab.get(params.tabId);
-    const stream = state?.stream;
-    if(state === undefined || stream === undefined) {
+    const rec = stateByTab.get(params.tabId);
+    const stream = rec?.stream;
+    if(rec === undefined || stream === undefined) {
         throw noFramesError(params.tabId);
     }
-    const gif = await (state.finished ?? stream.finish());
+    const { finished, durationMs, autoStop } = await gifToExport(rec, stream);
+    const { gif } = finished;
     if(gif === undefined) {
         throw noFramesError(params.tabId);
     }
     const out: GifCreatorResult = {
         tabId:      params.tabId,
         action:     'export',
-        frameCount: frameCountOf(state),
-        durationMs: elapsedMs(state, record.timer),
+        frameCount: finished.frameCount,
+        durationMs,
         gifSize:    gif.byteLength,
-        ...recordingFields(state),
-        ...qualityNote(params, state),
+        ...recordingFields(finished, autoStop, record.maxGifBytes),
+        ...qualityNote(params, rec),
     };
     // `download` defaults to true for export; only an explicit `false` skips
     // delivery (no `_gifData`, so the app saves no file) — useful for callers

@@ -19,8 +19,8 @@
  * Frames are captured only while the tab is the active tab of its window.
  * `computer` `screenshot` brings the tab to the front (and can return the
  * RETRYABLE `tab_activation_lost` under foreground contention, docs/PROTOCOL.md
- * N-01), so a recording cycle that still ends with no frames is retried; a
- * failed export is never accepted.
+ * N-01), so a recording cycle that still ends with fewer than two frames is
+ * retried; a failed export is never accepted.
  *
  * Image-block assertions for `computer` screenshot/zoom live in
  * `input.e2e.test.ts`; the screenshot here only brings the tab to the front.
@@ -105,9 +105,10 @@ async function bringToFront(tabId: number): Promise<void> {
 }
 
 /**
- * One start → front → record → stop cycle; returns the stop result. A
- * recording that captured nothing (another tab took the front the whole time)
- * is cleared and recorded again; after {@link RECORD_ATTEMPTS} the test fails.
+ * One start → front → record (with a visible change halfway) → stop cycle;
+ * returns the stop result. A recording with fewer than two frames (another tab
+ * took the front) is cleared and recorded again; after
+ * {@link RECORD_ATTEMPTS} the test fails.
  */
 async function recordFrames(tabId: number): Promise<GifResult> {
     const client = getClient();
@@ -118,16 +119,26 @@ async function recordFrames(tabId: number): Promise<GifResult> {
         // A fresh start is a clean slate: at most the one initial frame (best-effort, skipped when the tab is not active).
         expect([0, 1]).toContain(started.frameCount);
         await bringToFront(tabId);
-        await delay(RECORD_MS);
+        await delay(RECORD_MS / 2);
+        // A visible change halfway: the recording has captures from before it and after it.
+        expectOk(await client.callTool('javascript_tool', {
+            action: 'javascript_exec',
+            text:   'document.body.style.background = "rgb(200, 30, 30)"; "changed"',
+            tabId,
+        }));
+        await delay(RECORD_MS / 2);
         const stopped = asGifResult(expectOk(await client.callTool('gif_creator', { action: 'stop_recording', tabId })));
         expect(stopped.tabId).toBe(tabId);
         expect(stopped.action).toBe('stop_recording');
         expect(stopped.durationMs).toBeGreaterThan(0);
-        // The caller stopped it: no cap is named. A skipped-capture count is never 0.
+        // The caller stopped it: no cap is named. A recording this short never
+        // fills the 100 MB queue of captures, so none was skipped and the
+        // count (present only when captures were skipped) is absent.
         expect(stopped).not.toHaveProperty('stoppedBy');
-        expect(stopped.skippedFrames ?? 1).toBeGreaterThan(0);
-        if(stopped.frameCount > 0 || attempt >= RECORD_ATTEMPTS) {
-            expect(stopped.frameCount).toBeGreaterThan(0);
+        expect(stopped).not.toHaveProperty('skippedFrames');
+        if(stopped.frameCount >= 2 || attempt >= RECORD_ATTEMPTS) {
+            // At least a capture from each side of the change (each half lasts longer than a capture interval).
+            expect(stopped.frameCount).toBeGreaterThanOrEqual(2);
             return stopped;
         }
         expectOk(await client.callTool('gif_creator', { action: 'clear', tabId }));
@@ -191,6 +202,14 @@ function gifLifecycleTest(): void {
             expect(statSync(saved).size).toBe(gifSize);
             const gif = readFileSync(saved);
             expect(['GIF87a', 'GIF89a']).toContain(gif.subarray(0, 6).toString('latin1'));
+            // Every export of a stopped recording hands over the same GIF:
+            // a second one is saved as a byte-identical file.
+            const againFilename = `e2e-recording-again-${Date.now().toString()}.gif`;
+            const again = asGifResult(expectOk(await client.callTool(
+                'gif_creator', { action: 'export', tabId, download: true, filename: againFilename }
+            )));
+            expect(again.path).not.toBe(exported.path);
+            expect(readFileSync(String(again.path)).equals(gif)).toBe(true);
             // Frames are kept at the viewport's size in CSS pixels, so the
             // GIF's logical screen is the viewport.
             expect({ width: gif.readUInt16LE(6), height: gif.readUInt16LE(8) }).toEqual({

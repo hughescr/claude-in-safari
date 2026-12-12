@@ -28,6 +28,7 @@ export type { GifFrameImage } from './gif-pixels';
 export {
     buildGifCreatorHandler,
     dropTabFromGifState,
+    GIF_BROWSER_WAIT_TIMEOUT_MS,
     GIF_EXPORT_MAX_BYTES,
     MAX_FRAMES,
     MAX_GIF_TABS,

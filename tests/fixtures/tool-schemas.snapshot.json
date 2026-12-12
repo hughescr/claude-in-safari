@@ -288,7 +288,7 @@
             "type": "string"
           },
           "options": {
-            "description": "For export; only quality has an effect.",
+            "description": "For start_recording; only quality has an effect.",
             "properties": {
               "quality": {
                 "description": "1 (best) to 30 (default 10).",

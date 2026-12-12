@@ -67,7 +67,7 @@ const EXPORTED_FUNCTIONS = [
     'enc_local_palettes',
 ] as const;
 
-/** The module's `ERR_FULL`: the frame would take the GIF past its size limit, and was not added. */
+/** The module's `ERR_FULL`: the frame (or the finish) would take the GIF past its size limit; nothing changed. */
 const STATUS_FULL = 5;
 
 /** The module's status codes other than `OK` (0) and `ERR_FULL`, as `lib.rs` defines them. */
@@ -130,9 +130,17 @@ export class WasmGifEncoder {
         };
     }
 
-    /** The GIF as it would be if the recording ended at `endCs` (a copy); frames may follow. */
+    /**
+     * The GIF as it would be if the recording ended at `endCs` (a copy);
+     * frames may follow. Throws when that GIF would pass its size limit (the
+     * stream is unchanged).
+     */
     public finish(endCs: number): Uint8Array<ArrayBuffer> {
-        checkStatus(this.#exports.enc_finish(endCs), 'finish the GIF');
+        const status = this.#exports.enc_finish(endCs);
+        if(status === STATUS_FULL) {
+            throw new InternalError('gif_creator: the GIF encoder could not finish the GIF: it would pass its size limit', { tool: 'gif_creator', status });
+        }
+        checkStatus(status, 'finish the GIF');
         const length = this.#exports.enc_output_len();
         const at = this.#exports.enc_output_ptr();
         // The view comes after the last call into the module, which may grow its memory.

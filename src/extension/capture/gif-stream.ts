@@ -12,34 +12,51 @@
  *      what string equality does. Identical: nothing is decoded or queued; the
  *      frame before simply stays on screen, because a frame's delay runs until
  *      the next frame's capture time. Exactly one capture's text is kept for
- *      this. A screen that did not change but whose PNG differs is decoded,
- *      and the encoder folds the identical pixels into the delay instead
+ *      this, and none once the stream is sealed, closed or failed. A screen
+ *      that did not change but whose PNG differs is decoded, and the encoder
+ *      folds the identical pixels into the delay instead
  *      (`wasm/gif-encoder/src/stream.rs`); the shortcut only saves the work.
  *   2. **Room in the queue?** Captures waiting for the worker are bounded by
  *      their PNG bytes ({@link MAX_QUEUED_CAPTURE_BYTES}). A capture that does
  *      not fit is skipped and counted ({@link GifStreamStats.skipped}); the
  *      frame before it stays on screen until the next capture that is added,
- *      so the GIF's timing stays true.
+ *      or, when none is, until the skipped capture's time plus one capture
+ *      interval, so the GIF's timing stays true.
  *   3. **Queued**, as a PNG `Blob` with its sizes ({@link GifFrameImage}),
  *      then handed to the worker in capture order, one at a time: the worker
  *      decodes and scales it and adds it to the growing GIF (or, for a worker
  *      without the image APIs, the page decodes it with the same drawing
- *      code, `gif-pixels.ts`, and sends the pixels). The `Blob` is released
+ *      code, `gif-pixels.ts`, and sends the pixels). Nothing of it is kept
  *      once the worker has added it.
+ *
+ * Every time is on the recording's clock (ms since it started) and is
+ * clamped to {@link GifStreamDeps.maxEndMs}, the recording's duration cap; so
+ * is the GIF's end, one capture interval after the last capture.
  *
  * Every call to the worker — the start of the GIF, each capture, each finish —
  * goes through one chain, in the order it was asked for, so a finish comes
  * after every capture offered before it.
+ *
+ * ## Finishing
+ *
+ * {@link GifRecordingStream.finish} is a snapshot: the frame count, the
+ * identical and skipped counts and the end time are the ones that stood when
+ * it was asked for, and the GIF holds exactly those captures. Only what
+ * happened to those captures on their way to the worker can change it (a
+ * refusal for the GIF's size, a failure). A terminal finish (the recording
+ * stopped) also seals the stream: a capture offered after it, or still being
+ * prepared when it was asked for, is left out and not counted.
  *
  * ## Ending
  *
  * A frame the encoder refuses because the finished GIF would pass its size
  * limit ends the stream as full ({@link GifStreamDeps.onFull}): it and every
  * capture after it are left out, and the GIF ends at that capture's time. A
- * failure of the worker or of a decode ends it as failed
- * ({@link GifStreamDeps.onFailure}); the stream releases the worker, and
- * {@link GifRecordingStream.finish} throws the failure, naming what was being
- * done (`data.phase`).
+ * failure of the worker (whether or not a request was in flight) or of a
+ * decode ends it as failed ({@link GifStreamDeps.onFailure}); the stream
+ * releases the worker, and {@link GifRecordingStream.finish} throws the
+ * failure, naming what was being done (`data.phase`). Closing the stream is
+ * not a failure: what is queued is dropped and a finish has no GIF.
  */
 
 import { InternalError } from '../../errors';
@@ -74,7 +91,7 @@ export interface GifStreamStats extends GifEncoderStats {
     decoded:   number
 }
 
-/** A capture: its PNG data URL and when it was taken (ms, the recorder's clock). */
+/** A capture: its PNG data URL and when it was taken (ms on the recording's clock). */
 export interface Capture {
     dataUrl: string
     at:      number
@@ -86,27 +103,55 @@ export interface PreparedCapture {
     gif:   PixelSize
 }
 
+/** A GIF finished from the stream, with the counts of the captures in it as they stood when it was asked for. */
+export interface FinishedGif {
+    /** The GIF's bytes; `undefined` when no frame was added (or the stream was closed). */
+    gif:        Uint8Array | undefined
+    /** Captures in the GIF: added, and byte-identical ones; not skipped or refused ones. */
+    frameCount: number
+    /** When the GIF ends, ms on the recording's clock. */
+    endMs:      number
+    /** Captures byte-identical to the one before. */
+    identical:  number
+    /** Captures left out because the queue was full. */
+    skipped:    number
+    /** The encoder refused one of its captures for the GIF's size: the GIF ends at that capture's time. */
+    full:       boolean
+}
+
 export interface GifStreamDeps {
     session:        GifEncodeSession
     frames:         GifFramesApi
-    /** The recorder's time (ms) that is 0 on the recording's clock. */
-    originMs:       number
     /** How long the last frame is shown after it was captured (ms). */
     lastFrameMs:    number
+    /** The latest time a frame or the GIF's end may have (ms on the recording's clock): the recording's duration cap. */
+    maxEndMs:       number
     /** {@link MAX_QUEUED_CAPTURE_BYTES}; a test seam. */
     maxQueuedBytes: number
+    /**
+     * Bound a wait that is not a request to the worker (the page-side
+     * decode): it rejects with a failure naming `phase` when `work` does not
+     * settle in time.
+     */
+    within:         <T>(work: Promise<T>, phase: string) => Promise<T>
     /** The encoder refused a frame: the GIF is as large as it may be. */
     onFull:         () => void
     /** The worker or a decode failed: the recording has no GIF. */
     onFailure:      (failure: InternalError) => void
 }
 
-/** A queued capture, and how many byte-identical captures followed it while it waited. */
+/** A queued capture: `seq` is how many captures were counted before it. */
 interface Queued {
-    image:     GifFrameImage
-    atCs:      number
-    bytes:     number
-    followers: number
+    image: GifFrameImage
+    atCs:  number
+    bytes: number
+    seq:   number
+}
+
+/** Where a refusal cut the GIF: the refused capture's place in the count and its time. */
+interface Cut {
+    seq:  number
+    atCs: number
 }
 
 /** The bytes a base64 `data:` URL holds. */
@@ -133,30 +178,38 @@ function isObjectWithPhase(data: unknown): boolean {
 export class GifRecordingStream {
     readonly stats: GifStreamStats = { captures: 0, identical: 0, skipped: 0, decoded: 0, gifBytes: 0, folded: 0, localPalettes: 0 };
 
-    readonly #deps:   GifStreamDeps;
+    readonly #deps:     GifStreamDeps;
     /** How long the last frame is shown, in hundredths of a second. */
-    readonly #lastCs: number;
-    #chain:           Promise<unknown> = Promise.resolve();
-    #previous:        string | undefined;
-    #last:            Queued | undefined;
-    #gif:             PixelSize | undefined;
+    readonly #lastCs:   number;
+    /** The latest time, in hundredths of a second. */
+    readonly #maxEndCs: number;
+    #chain:             Promise<unknown> = Promise.resolve();
+    /** The text of the last capture that was queued, for the byte-identical comparison. */
+    #previous:          string | undefined;
+    #gif:               PixelSize | undefined;
     #queuedBytes = 0;
-    #frameCount = 0;
+    /** Captures counted: queued and byte-identical ones. */
+    #counted = 0;
     #added = 0;
     #started = false;
     #endCs = 0;
-    #full = false;
+    #cut:               Cut | undefined;
+    #sealed = false;
     #closed = false;
-    #failure:         InternalError | undefined;
+    #failure:           InternalError | undefined;
 
     public constructor(deps: GifStreamDeps) {
         this.#deps = deps;
         this.#lastCs = Math.round(deps.lastFrameMs / 10);
+        this.#maxEndCs = Math.round(deps.maxEndMs / 10);
+        deps.session.onFailure((failure) => {
+            this.#fail(failure, 'wait for the next frame');
+        });
     }
 
     /** Captures in the recording: queued or added, and byte-identical ones; not skipped or refused ones. */
     public get frameCount(): number {
-        return this.#frameCount;
+        return Math.min(this.#counted, this.#cut?.seq ?? Number.POSITIVE_INFINITY);
     }
 
     /** Bytes of captures waiting for the worker. */
@@ -166,7 +219,17 @@ export class GifRecordingStream {
 
     /** Whether the encoder refused a frame for the GIF's size. */
     public get full(): boolean {
-        return this.#full;
+        return this.#cut !== undefined;
+    }
+
+    /** The recording's failure, once it failed. */
+    public get failure(): InternalError | undefined {
+        return this.#failure;
+    }
+
+    /** Whether the stream holds a capture's text for the byte-identical comparison. */
+    public get holdsCaptureText(): boolean {
+        return this.#previous !== undefined;
     }
 
     /** How the captures are decoded, in words. */
@@ -186,18 +249,17 @@ export class GifRecordingStream {
         }
         this.stats.captures += 1;
         const atCs = this.#centis(capture.at);
+        const endCs = Math.min(atCs + this.#lastCs, this.#maxEndCs);
         if(capture.dataUrl === this.#previous) {
             this.stats.identical += 1;
-            this.#frameCount += 1;
-            if(this.#last !== undefined) {
-                this.#last.followers += 1;
-            }
-            this.#endCs = atCs + this.#lastCs;
+            this.#counted += 1;
+            this.#endCs = endCs;
             return 'identical';
         }
         const bytes = dataUrlByteLength(capture.dataUrl);
         if(this.#queuedBytes + bytes > this.#deps.maxQueuedBytes) {
             this.stats.skipped += 1;
+            this.#endCs = endCs;
             return 'skipped';
         }
         this.#queuedBytes += bytes;
@@ -212,55 +274,86 @@ export class GifRecordingStream {
             this.#queuedBytes -= bytes;
             return 'ended';
         }
-        this.#queue({ image: prepared.image, atCs, bytes, followers: 0 }, prepared.gif, capture.dataUrl);
-        return 'queued';
-    }
-
-    /**
-     * The GIF as it would be if the recording ended after the captures offered
-     * so far, once the worker has added every one of them; `undefined` when no
-     * frame was added. Throws the recording's failure. The stream goes on.
-     */
-    public async finish(): Promise<Uint8Array | undefined> {
-        return this.#enqueue(async () => {
-            if(this.#failure !== undefined) {
-                throw this.#failure;
-            }
-            if(this.#added === 0) {
-                return undefined;
-            }
-            try {
-                return await this.#deps.session.finish(this.#endCs);
-            } catch (err) {
-                throw this.#fail(err, 'finish the GIF');
-            }
-        });
-    }
-
-    /** Release the worker; captures still queued are dropped. Idempotent. */
-    public close(): void {
-        this.#closed = true;
-        this.#deps.session.close();
-    }
-
-    #ended(): boolean {
-        return this.#closed || this.#full || this.#failure !== undefined;
-    }
-
-    #centis(at: number): number {
-        return Math.max(0, Math.round((at - this.#deps.originMs) / 10));
-    }
-
-    #queue(item: Queued, gif: PixelSize, dataUrl: string): void {
-        this.#previous = dataUrl;
-        this.#last = item;
-        this.#gif ??= gif;
-        this.#frameCount += 1;
-        this.#endCs = item.atCs + this.#lastCs;
+        this.#previous = capture.dataUrl;
+        this.#gif ??= prepared.gif;
+        this.#endCs = endCs;
+        const item: Queued = { image: prepared.image, atCs, bytes, seq: this.#counted };
+        this.#counted += 1;
         this.#enqueue(async () => this.#add(item)).catch((err: unknown) => {
             // `#add` settles every failure itself; nothing reaches here.
             const _settled = err;
         });
+        return 'queued';
+    }
+
+    /**
+     * The GIF of the captures offered so far, once the worker has added every
+     * one of them, with their counts as they stand now (see the file comment).
+     * `terminal`: the recording stopped; the stream is sealed first, and takes
+     * no capture after. Throws the recording's failure. Otherwise the stream
+     * goes on.
+     */
+    public async finish(terminal: boolean): Promise<FinishedGif> {
+        if(terminal) {
+            this.#sealed = true;
+            this.#previous = undefined;
+        }
+        const snapshot = { counted: this.#counted, endCs: this.#endCs, identical: this.stats.identical, skipped: this.stats.skipped };
+        return this.#enqueue(async () => {
+            if(this.#failure !== undefined) {
+                throw this.#failure;
+            }
+            // Every capture before this finish has been handled, and none after it yet: a cut is in its captures.
+            const cut = this.#cut;
+            const endCs = cut === undefined ? snapshot.endCs : cut.atCs;
+            const finished: FinishedGif = {
+                gif:        undefined,
+                frameCount: Math.min(snapshot.counted, cut?.seq ?? Number.POSITIVE_INFINITY),
+                endMs:      endCs * 10,
+                identical:  snapshot.identical,
+                skipped:    snapshot.skipped,
+                full:       cut !== undefined,
+            };
+            if(this.#added === 0 || this.#closed) {
+                return finished;
+            }
+            try {
+                finished.gif = await this.#deps.session.finish(endCs);
+            } catch (err) {
+                // Closed while it finished: the worker was released on purpose.
+                if(this.#isClosed()) {
+                    return finished;
+                }
+                throw this.#fail(err, 'finish the GIF');
+            }
+            return finished;
+        });
+    }
+
+    /** Release the worker; captures still queued are dropped, and a finish has no GIF. Idempotent. */
+    public close(): void {
+        this.#closed = true;
+        this.#previous = undefined;
+        this.#deps.session.close();
+    }
+
+    /** Whether the stream was closed (read afresh after a wait). */
+    #isClosed(): boolean {
+        return this.#closed;
+    }
+
+    /** No capture may be offered any more. */
+    #ended(): boolean {
+        return this.#sealed || this.#halted();
+    }
+
+    /** No capture may be added any more. */
+    #halted(): boolean {
+        return this.#closed || this.#cut !== undefined || this.#failure !== undefined;
+    }
+
+    #centis(at: number): number {
+        return Math.min(Math.max(0, Math.round(at / 10)), this.#maxEndCs);
     }
 
     /** Run `op` after every call to the worker asked for before it. */
@@ -273,8 +366,7 @@ export class GifRecordingStream {
     /** Hand `item` to the worker (decoding it on the page when the worker cannot). */
     async #add(item: Queued): Promise<void> {
         try {
-            if(this.#ended()) {
-                this.#frameCount -= 1 + item.followers;
+            if(this.#halted()) {
                 return;
             }
             const outcome = await this.#send(item);
@@ -285,9 +377,8 @@ export class GifRecordingStream {
             if(outcome.fits) {
                 this.#added += 1;
             } else {
-                this.#full = true;
-                this.#frameCount -= 1 + item.followers;
-                this.#endCs = item.atCs;
+                this.#cut = { seq: item.seq, atCs: item.atCs };
+                this.#previous = undefined;
                 this.#deps.onFull();
             }
         } catch (err) {
@@ -307,22 +398,33 @@ export class GifRecordingStream {
             return session.addFrameImage(item.image, item.atCs);
         }
         const size = this.#gif ?? item.image.fit;
+        const phase = 'decode a capture on the background page';
         let rgba: Uint8Array;
         try {
-            rgba = await this.#deps.frames.decode(item.image, size.width, size.height);
+            rgba = await this.#deps.within(this.#deps.frames.decode(item.image, size.width, size.height), phase);
         } catch (err) {
-            throw asFailure(err, 'decode a capture on the background page');
+            throw asFailure(err, phase);
         }
         return session.addFrame(rgba, item.atCs);
     }
 
-    /** End the stream as failed with `err` (the first failure wins), release the worker, and say so once. */
+    /**
+     * End the stream as failed with `err` (the first failure wins), release
+     * the worker, and say so once. A closed stream does not fail: its worker
+     * was released on purpose.
+     */
     #fail(err: unknown, phase: string): InternalError {
-        if(this.#failure === undefined) {
-            this.#failure = asFailure(err, phase);
-            this.#deps.session.close();
-            this.#deps.onFailure(this.#failure);
+        if(this.#failure !== undefined) {
+            return this.#failure;
         }
-        return this.#failure;
+        const failure = asFailure(err, phase);
+        if(this.#closed) {
+            return failure;
+        }
+        this.#failure = failure;
+        this.#previous = undefined;
+        this.#deps.session.close();
+        this.#deps.onFailure(failure);
+        return failure;
     }
 }

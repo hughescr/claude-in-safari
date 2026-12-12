@@ -356,6 +356,7 @@ function contractGifEncoder(opts: ContractGifEncoderOptions = {}): GifEncoderApi
                 addFrameImage: add,
                 finish:        () => Promise.resolve(new Uint8Array(gif)),
                 close:         () => undefined,
+                onFailure:     () => undefined,
             });
         },
     };
@@ -441,6 +442,8 @@ function buildContractRegistry(): { registry: ToolRegistry } {
     const gifTimerApi = {
         setInterval:   (_cb: () => void, _ms: number): unknown => 0,
         clearInterval: (_h: unknown): void => undefined,
+        // Nothing times out in the contract: every wait answers at once.
+        startTimeout:  (_cb: () => void, _ms: number): (() => void) => () => undefined,
         now:           (): number => SEED_TIMESTAMP,
     };
     const syncSetTimeout = (cb: () => void, _ms: number): unknown => {
@@ -1138,6 +1141,7 @@ describe('wire-protocol contract', () => {
                             return 0;
                         },
                         clearInterval: () => undefined,
+                        startTimeout:  () => () => undefined,
                         now:           () => SEED_TIMESTAMP,
                     },
                     encoder,

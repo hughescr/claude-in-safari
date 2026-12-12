@@ -344,13 +344,200 @@ fn the_local_palette_threshold_separates_a_close_colour_from_a_new_one() {
     assert_eq!(at_error(40), 1);
 }
 
+/// A frame `width` pixels wide in which pixel `i` (row-major) is `even` for even
+/// `i` and `odd` otherwise: with an odd `width`, a checkerboard.
+fn alternating(width: usize, height: usize, even: [u8; 3], odd: [u8; 3]) -> Vec<u8> {
+    (0..width * height)
+        .flat_map(|i| {
+            let [r, g, b] = if i % 2 == 0 { even } else { odd };
+            [r, g, b, 255]
+        })
+        .collect()
+}
+
+/// A change of two colours in a pattern as long as the sampling stride is
+/// still exactly those two colours: the palette is the colours themselves, not
+/// a learned approximation of a sample that could see only one of them.
 #[test]
-fn coprime_stride_shares_no_factor_with_the_row_length() {
-    assert_eq!(coprime_stride(0, 1280), 1);
-    assert_eq!(coprime_stride(1, 1280), 1);
-    assert_eq!(coprime_stride(8, 1280), 9);
-    assert_eq!(coprime_stride(8, 1279), 8);
-    assert_eq!(coprime_stride(2, 1238), 3);
+fn a_periodic_two_colour_change_keeps_both_colours_exactly() {
+    let (width, height) = (513, 252);
+    let first = solid(width, height, [255, 255, 255]);
+    let later = alternating(width, height, [255, 0, 0], [0, 0, 255]);
+    for speed in [1, 10] {
+        let mut stream = GifStream::new(width as u16, height as u16, speed, NO_LIMIT);
+        stream.add_frame(&first, 0).unwrap();
+        stream.add_frame(&later, 10).unwrap();
+        assert_eq!(stream.stats().local_palettes, 1, "speed {speed}");
+        let gif = decode(stream.finish(20).unwrap());
+        assert!(gif.frames[1].local_palette, "speed {speed}");
+        assert_eq!(
+            max_error(&gif.frames[1].picture, &later),
+            0,
+            "speed {speed}"
+        );
+    }
+}
+
+/// One new pixel is one new colour: the palette has it exactly, where NeuQuant
+/// learning from a single sample gives a grey.
+#[test]
+fn a_single_changed_pixel_keeps_its_colour_exactly() {
+    let (width, height) = (16, 16);
+    let first = solid(width, height, [255, 255, 255]);
+    let mut later = first.clone();
+    paint(&mut later, width, rect(0, 0, 1, 1), [255, 0, 0]);
+    for speed in [1, 10] {
+        let mut stream = GifStream::new(width as u16, height as u16, speed, NO_LIMIT);
+        stream.add_frame(&first, 0).unwrap();
+        stream.add_frame(&later, 10).unwrap();
+        let gif = decode(stream.finish(20).unwrap());
+        assert_eq!(gif.frames[1].rect, rect(0, 0, 1, 1), "speed {speed}");
+        assert_eq!(gif.frames[1].picture[0], [255, 0, 0], "speed {speed}");
+        assert_eq!(
+            max_error(&gif.frames[1].picture, &later),
+            0,
+            "speed {speed}"
+        );
+    }
+}
+
+/// A change of exactly 255 colours (the most a table holds beside the
+/// transparent index) is all of them exactly.
+#[test]
+fn a_change_of_255_colours_is_exact() {
+    let (width, height) = (32, 16);
+    let first = solid(width, height, [255, 255, 255]);
+    let exact: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let step = (i % 255) as u8;
+            [step, 7, 200 - step / 2, 255]
+        })
+        .collect();
+    let mut stream = GifStream::new(width as u16, height as u16, 10, NO_LIMIT);
+    stream.add_frame(&first, 0).unwrap();
+    stream.add_frame(&exact, 10).unwrap();
+    let gif = decode(stream.finish(20).unwrap());
+    assert!(gif.frames[1].local_palette);
+    assert_eq!(max_error(&gif.frames[1].picture, &exact), 0);
+}
+
+/// A pattern of more than 255 colours that repeats at the sampling stride is
+/// still learned from both of its phases.
+#[test]
+fn a_periodic_change_of_many_colours_is_learned_from_both_phases() {
+    let (width, height) = (513, 252);
+    let first = solid(width, height, [255, 255, 255]);
+    let later: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let step = (i / 2 % 256) as u8;
+            if i % 2 == 0 {
+                [255, step, 0, 255]
+            } else {
+                [0, step, 255, 255]
+            }
+        })
+        .collect();
+    for speed in [1, 10] {
+        let mut stream = GifStream::new(width as u16, height as u16, speed, NO_LIMIT);
+        stream.add_frame(&first, 0).unwrap();
+        stream.add_frame(&later, 10).unwrap();
+        assert_eq!(stream.stats().local_palettes, 1, "speed {speed}");
+        let gif = decode(stream.finish(20).unwrap());
+        assert!(
+            max_error(&gif.frames[1].picture, &later) <= 48,
+            "speed {speed}"
+        );
+    }
+}
+
+/// A sample takes one pixel per stratum, and a pattern that alternates between
+/// two colour families (512 colours, so no exact palette applies) is sampled in
+/// both phases at every stride (a plain even stride would see only one).
+#[test]
+fn a_stratified_sample_sees_every_phase_of_a_periodic_pattern() {
+    let pixels: Vec<[u8; RGBA]> = (0..20_000usize)
+        .map(|i| {
+            let step = (i / 2 % 256) as u8;
+            if i % 2 == 0 {
+                [255, step, 0, 255]
+            } else {
+                [0, step, 255, 255]
+            }
+        })
+        .collect();
+    for stride in [1, 2, 4, 6, 10, 100] {
+        let sample = stratified_sample(pixels.iter(), stride);
+        let taken = sample.as_chunks::<RGBA>().0;
+        assert_eq!(
+            taken.len(),
+            pixels.len().div_ceil(stride),
+            "stride {stride}"
+        );
+        if stride > 1 {
+            let red = taken.iter().filter(|p| p[0] == 255).count();
+            let blue = taken.iter().filter(|p| p[2] == 255).count();
+            assert!(
+                red > taken.len() / 4 && blue > taken.len() / 4,
+                "stride {stride}: {red} red, {blue} blue"
+            );
+        }
+    }
+    let again = stratified_sample(pixels.iter(), 10);
+    assert_eq!(again, stratified_sample(pixels.iter(), 10), "deterministic");
+}
+
+/// The set holds colours in the order first seen, at most 255 of them, and finds
+/// each again.
+#[test]
+fn a_colour_set_holds_255_colours_in_the_order_first_seen() {
+    let mut set = ColourSet::new();
+    for i in 0..PALETTE_COLORS {
+        let color = [(i * 7 % 256) as u8, i as u8, 3];
+        assert_eq!(set.insert(color), Some(i as u8));
+        assert_eq!(set.insert(color), Some(i as u8));
+    }
+    assert_eq!(set.insert([1, 2, 4]), None);
+    assert_eq!(set.insert([0, 0, 3]), Some(0));
+    assert_eq!(set.index_of([7, 1, 3]), Some(1));
+    assert_eq!(set.index_of([1, 2, 4]), None);
+    assert_eq!(set.colors.len(), PALETTE_COLORS);
+}
+
+/// The delays of the frames of a GIF of one still picture shown for `delay`.
+fn still_delays(delay: u32) -> Vec<u16> {
+    let a = solid(W, H, [250, 250, 250]);
+    let gif = decode(&encode(&[(&a, 0)], delay, 10));
+    gif.frames.iter().map(|f| f.delay).collect()
+}
+
+/// A delay one hundredth past what a frame holds does not leave a continuation
+/// of 1/100 s, which browsers show as 1/10 s: the frame before gives it one.
+#[test]
+fn a_continuation_is_never_shorter_than_the_shortest_delay() {
+    assert_eq!(still_delays(65_535), vec![65_535]);
+    assert_eq!(still_delays(65_536), vec![65_534, 2]);
+    assert_eq!(still_delays(65_537), vec![65_535, 2]);
+    assert_eq!(still_delays(131_071), vec![65_535, 65_534, 2]);
+    assert_eq!(still_delays(131_072), vec![65_535, 65_535, 2]);
+}
+
+/// The size check counts the continuation frames `write_frame` writes.
+#[test]
+fn the_continuations_counted_are_the_continuations_written() {
+    let around = |edge: u32| edge - 3..=edge + 3;
+    let delays = around(65_535)
+        .chain(around(131_070))
+        .chain(around(196_605))
+        .chain([2, 100, 1_000_000]);
+    for delay in delays {
+        let delays = still_delays(delay);
+        assert_eq!(delays.len() - 1, continuations(delay), "delay {delay}");
+        assert_eq!(delays.iter().map(|d| u32::from(*d)).sum::<u32>(), delay);
+        assert!(
+            delays.iter().all(|d| u32::from(*d) >= MIN_DELAY_CS),
+            "delay {delay}: {delays:?}"
+        );
+    }
 }
 
 /// A change larger than a local palette learns from whole: it learns from a
@@ -473,6 +660,50 @@ fn a_frame_past_the_size_limit_is_refused_and_changes_nothing() {
     assert_eq!(tiny.add_frame(&a, 0), Err(StreamError::Full));
     assert!(matches!(tiny.finish(10), Err(StreamError::NoFrames)));
     assert_eq!(tiny.finished_len(), 0);
+}
+
+/// The size of a GIF of one frame of `a` finished at `end`, with no limit.
+fn one_frame_len(a: &[u8], end: u32) -> usize {
+    encode(&[(a, 0)], end, 1).len()
+}
+
+/// An identical frame that would lengthen the pending delay past the room the
+/// size limit keeps is refused and changes nothing: the delay stays what the
+/// frames before it made, and the stream goes on.
+#[test]
+fn an_identical_frame_past_the_size_limit_is_refused_and_changes_nothing() {
+    let a = solid(W, H, [250, 250, 250]);
+    let room = one_frame_len(&a, 196_605);
+    let mut stream = GifStream::new(W as u16, H as u16, 1, room);
+    stream.add_frame(&a, 0).unwrap();
+    stream.add_frame(&a, 65_535).unwrap();
+    assert_eq!(stream.stats().folded, 1);
+    // One continuation frame would be needed, and the room is for two beyond it.
+    assert_eq!(stream.add_frame(&a, 65_536), Err(StreamError::Full));
+    assert_eq!(stream.stats().folded, 1);
+    let bytes = stream.finish(65_540).unwrap().to_vec();
+    assert!(bytes.len() <= room);
+    assert_eq!(total_delay(&decode(&bytes)), 65_540);
+}
+
+/// A finish at an end that would write more continuation frames than the size
+/// limit has room for is refused, changes nothing, and leaves the stream usable.
+#[test]
+fn a_finish_past_the_size_limit_is_refused_and_the_stream_stays_usable() {
+    let a = solid(W, H, [250, 250, 250]);
+    let room = one_frame_len(&a, 196_605);
+    let mut stream = GifStream::new(W as u16, H as u16, 1, room);
+    stream.add_frame(&a, 0).unwrap();
+    assert!(matches!(stream.finish(196_606), Err(StreamError::Full)));
+    assert!(stream.finish_bytes().is_none());
+    let bytes = stream.finish(100_000).unwrap().to_vec();
+    assert!(bytes.len() <= room);
+    assert_eq!(total_delay(&decode(&bytes)), 100_000);
+    let longest = stream.finish(196_605).unwrap().to_vec();
+    assert_eq!(longest.len(), room);
+    assert_eq!(total_delay(&decode(&longest)), 196_605);
+    assert!(matches!(stream.finish(196_606), Err(StreamError::Full)));
+    assert_eq!(stream.add_frame(&a, 10), Ok(()));
 }
 
 #[test]

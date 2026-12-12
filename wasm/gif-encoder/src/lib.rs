@@ -9,10 +9,13 @@
 //! 1. `enc_new(width, height, speed, max_bytes)`.
 //! 2. For each frame, as it is captured: write `width × height` RGBA pixels at
 //!    `enc_input_ptr()`, then `enc_add_frame(at_cs)` (its capture time).
-//!    [`ERR_FULL`] refuses a frame that would take the GIF past `max_bytes`.
+//!    [`ERR_FULL`] refuses a frame that would take the GIF past `max_bytes`
+//!    (an unchanged frame included: it lengthens the delay of the frame before).
 //! 3. At any point, `enc_finish(end_cs)`: the GIF as it would be if the
 //!    recording ended at `end_cs` is `enc_output_len()` bytes at
 //!    `enc_output_ptr()`, until the next call. Frames may follow.
+//!    [`ERR_FULL`] refuses an `end_cs` that would take the GIF past
+//!    `max_bytes`; a smaller one may still succeed.
 //!
 //! `enc_gif_len()`, `enc_folded()` and `enc_local_palettes()` say how the GIF
 //! is growing.
@@ -36,8 +39,8 @@ pub const ERR_STATE: i32 = 2;
 pub const ERR_ENCODE: i32 = 3;
 /// `enc_finish` with no frame added.
 pub const ERR_NO_FRAMES: i32 = 4;
-/// The frame would take the finished GIF past `max_bytes`; it was not added
-/// and nothing changed.
+/// The frame (`enc_add_frame`), or the ending (`enc_finish`), would take the
+/// finished GIF past `max_bytes`; nothing changed.
 pub const ERR_FULL: i32 = 5;
 
 /// The largest frame accepted, in bytes of RGBA (two copies of it are held).
@@ -114,7 +117,8 @@ pub extern "C" fn enc_add_frame(at_cs: u32) -> i32 {
 }
 
 /// Write the GIF as it would be if the recording ended at `end_cs`; its bytes
-/// are then at `enc_output_ptr()` until the next call.
+/// are then at `enc_output_ptr()` until the next call. Returns [`ERR_FULL`],
+/// changing nothing, when that GIF would pass `max_bytes`.
 #[no_mangle]
 pub extern "C" fn enc_finish(end_cs: u32) -> i32 {
     with_session(ERR_STATE, |session| match session.stream.finish(end_cs) {
@@ -233,5 +237,23 @@ mod tests {
         write_input(&[255, 0, 0, 255, 0, 0, 255, 255]);
         assert_eq!(enc_add_frame(0), ERR_FULL);
         assert_eq!(enc_finish(10), ERR_NO_FRAMES);
+    }
+
+    #[test]
+    fn refuses_a_finish_past_the_size_limit_and_goes_on() {
+        let frame = [255, 0, 0, 255, 0, 0, 255, 255];
+        assert_eq!(enc_new(2, 1, 10, u32::MAX), OK);
+        write_input(&frame);
+        assert_eq!(enc_add_frame(0), OK);
+        assert_eq!(enc_finish(196_605), OK);
+        let limit = enc_output_len();
+        assert_eq!(enc_new(2, 1, 10, limit), OK);
+        write_input(&frame);
+        assert_eq!(enc_add_frame(0), OK);
+        assert_eq!(enc_finish(196_606), ERR_FULL);
+        assert_eq!(enc_output_len(), 0);
+        assert!(enc_output_ptr().is_null());
+        assert_eq!(enc_finish(196_605), OK);
+        assert_eq!(enc_output_len(), limit);
     }
 }

@@ -224,6 +224,42 @@ describe('buildWorkerGifEncoder', () => {
         session.close();
     });
 
+    it('tells the failure listener at once when the worker fails with no request in flight, and only once', async () => {
+        const host = makeHost();
+        const session = await started(host);
+        const told: InternalError[] = [];
+        session.onFailure((failure) => {
+            told.push(failure);
+        });
+        onlyWorker(host).fail('idle');
+        onlyWorker(host).fail('again');
+        expect(told).toHaveLength(1);
+        expect(told[0]?.data).toMatchObject({ phase: 'wait for the next frame' });
+        // A listener that comes later hears of the failure at once.
+        const late: InternalError[] = [];
+        session.onFailure((failure) => {
+            late.push(failure);
+        });
+        expect(late).toEqual(told);
+        session.close();
+    });
+
+    it('does not take releasing the worker for a failure', async () => {
+        const host = makeHost();
+        const session = await buildWorkerGifEncoder(host).open(OPTIONS);
+        const told: InternalError[] = [];
+        session.onFailure((failure) => {
+            told.push(failure);
+        });
+        // A request in flight when the worker is released fails, but the encoder did not.
+        const pending = session.start(SIZE).catch((error: unknown) => error);
+        session.close();
+        expect(await pending).toBeInstanceOf(InternalError);
+        onlyWorker(host).fail('after close');
+        expect(told).toEqual([]);
+        expect(onlyWorker(host).terminated).toBe(true);
+    });
+
     it('is internal_error naming the phase for an error reply, and every later request fails with it', async () => {
         const host = makeHost();
         const session = await started(host);

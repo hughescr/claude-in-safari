@@ -290,10 +290,12 @@ compiled to WebAssembly (`wasm/gif-encoder/`: `gif` + `color_quant`, plain
 `extern "C"` over linear memory, no wasm-bindgen; `src/lib.rs` is the
 interface, `src/stream.rs` the encoder: a global NeuQuant palette from the
 first frame, a local palette for a changed frame it fits worse than
-`LOCAL_PALETTE_MSE`, changed-rectangle sub-frames with unchanged pixels
-transparent, frames timed by capture time with identical ones folded into the
-previous delay, a pending last frame, a refused frame (`ERR_FULL`) past the
-GIF's size limit, and a non-destructive `enc_finish(end_cs)`).
+`LOCAL_PALETTE_MSE` (exactly the changed pixels' colours when they are at most
+255, else NeuQuant over a stratified sample whose offset varies per stratum),
+changed-rectangle sub-frames with unchanged pixels transparent, frames timed
+by capture time with identical ones folded into the previous delay, a pending
+last frame, a refused frame, fold or finish (`ERR_FULL`) past the GIF's size
+limit, and a non-destructive `enc_finish(end_cs)`).
 
 - **Build.** `tools/build-wasm.ts` runs `cargo build --release --locked
   --target wasm32-unknown-unknown` in the crate (the toolchain and target are
@@ -332,19 +334,38 @@ GIF's size limit, and a non-destructive `enc_finish(end_cs)`).
   and counted as `skippedFrames`), and the worker takes them in capture order,
   one at a time, through one promise chain that every worker call goes
   through, so a finish comes after every capture offered before it. A frame's
-  delay comes from capture times (`atCs` on the recording's clock; the encoder
-  gives a frame the time until the next frame that changed something), so a
-  skipped or byte-identical capture keeps the timing true. The recording is
-  capped by `MAX_FRAMES`, `MAX_RECORDING_MS` and the GIF's size,
-  `GIF_EXPORT_MAX_BYTES` (the encoder refuses a frame that would take the
-  finished GIF past it, exactly, with room for continuation frames); a
-  recording the connector stops by itself says which cap in `stoppedBy` /
-  `limit` (`max_frames`, `max_duration`, `max_gif_bytes`) on
-  `stop_recording` and `export`. `stop_recording` (and an auto-stop) waits for
-  the queue, finishes the GIF, keeps its bytes for every later `export` (no
-  re-encoding) and releases the worker; an `export` of a running recording
-  gets the GIF as it would end after the captures queued before it, and the
-  recording goes on. `options.quality` is read from `start_recording`; an
+  delay comes from capture times (`atCs` on the recording's clock:
+  `performance.now()` via the injected `GifTimerApi.now`, never read as going
+  backwards, clamped to `MAX_RECORDING_MS` and, during a stop, to the stop's
+  time; the encoder gives a frame the time until the next frame that changed
+  something, and the last frame lasts until one interval after the last
+  capture seen, skipped ones included), so a skipped or byte-identical capture
+  keeps the timing true. Each `start_recording` makes a new `Recording`
+  object (`gif-creator.ts`) with phases `starting` → `recording` → `stopping`
+  → `stopped`; everything it does acts on that object alone, so late work
+  never touches the recording that replaced it. It stops ONCE (`beginStop`,
+  shared by concurrent `stop_recording` calls, a cap and a failure; `stopping`
+  is entered synchronously, before any wait); setup and stop are serialized (a
+  stop during setup waits for it; a failed start leaves no recording; a start
+  during a stop waits). Every non-worker wait (tab check, capture, viewport
+  script, `keep`, the page-side decode, a stop's wait for the capture in
+  progress and its final capture) is bounded by
+  `GIF_BROWSER_WAIT_TIMEOUT_MS` (5 s) on the injected
+  `GifTimerApi.startTimeout`. The recording is capped by `MAX_FRAMES`,
+  `MAX_RECORDING_MS` and the GIF's size, `GIF_EXPORT_MAX_BYTES` (the encoder
+  refuses a frame that would take the finished GIF past it, exactly, with room
+  for continuation frames); `stop_recording` takes no final frame past a cap,
+  and the cap that decided where the GIF ends (a refused frame over any other)
+  is in `stoppedBy` / `limit` (`max_frames`, `max_duration`, `max_gif_bytes`)
+  on `stop_recording` and `export`. `stop_recording` (and an auto-stop) waits
+  for the queue, seals the stream (`finish(true)`: a capture prepared after it
+  is neither added nor counted), finishes the GIF, keeps its bytes for every
+  later `export` (no re-encoding) and releases the worker; an `export` of a
+  running recording is a snapshot (`finish(false)`: the GIF, counts and
+  duration of the captures offered before it), and the recording goes on.
+  The stream keeps no capture once it is added, and drops the one capture
+  text it keeps for the byte-identical check when it is sealed, closed or
+  failed. `options.quality` is read from `start_recording`; an
   `export` asking for another gets a `note`. The GIF's size is fixed once, by
   the recording's first capture (the viewport in CSS pixels, else the
   capture's own size), the viewport is read again only when a capture's pixel
@@ -358,17 +379,19 @@ GIF's size limit, and a non-destructive `enc_finish(end_cs)`).
   fallback). The worker's answer to `open` says whether it has the image APIs;
   if not, the page decodes with the same code and sends pixels. When a
   recording is finished the background page logs one `console.info` line
-  (captures, decoded, byte-identical, folded, local palettes, skipped, GIF
-  bytes, decode path); no result carries it. Each request to the worker waits
-  at most `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request never per
-  recording) on an injected `startTimeout` (tests advance it by hand); a
-  silent or failed worker fails the recording, which stops, and the next
+  (captures, decoded, byte-identical, folded, local palettes, skipped, the
+  finished GIF's length, decode path); no result carries it. Each request to
+  the worker waits at most `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request
+  never per recording) on an injected `startTimeout` (tests advance it by
+  hand); a silent or failed worker — also one that fails with no request in
+  flight, told through `GifEncodeSession.onFailure` (an intentional `close` is
+  not a failure) — fails the recording, which stops at once, and the next
   `stop_recording` and every `export` are an `internal_error` naming the phase
   (`data.phase`). Draining a full queue takes about 15 s, so the app waits
   `ToolDispatcher.gifDrainTimeout` (5 min) for `stop_recording` and `export`,
   not 30 s. A delay past what one GIF frame holds (65,535 hundredths of a
-  second) continues in 1 × 1 transparent frames (`stream.rs`), so no duration
-  is lost.
+  second) continues in 1 × 1 transparent frames (`stream.rs`; the last never
+  under `MIN_DELAY_CS`, so 65,536 is 65,534 + 2), so no duration is lost.
 - **CSP rule.** The manifest's `content_security_policy.extension_pages` is
   exactly `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`: without
   `'wasm-unsafe-eval'` Safari refuses every way of compiling a module.

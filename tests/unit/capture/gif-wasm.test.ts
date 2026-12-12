@@ -132,6 +132,22 @@ describe('the GIF encoder module', () => {
         expect(decodeGif(gif).frames.map(f => f.delayCs)).toEqual([30]);
     });
 
+    it('refuses a finish whose ending would take the GIF past its size limit, and finishes a shorter one', () => {
+        const probe = start();
+        probe.addFrame(pageFrame(W, H, 0), 0);
+        const limit = probe.finish(196_605).length;
+        const encoder = start({ maxBytes: limit });
+        expect(encoder.addFrame(pageFrame(W, H, 0), 0)).toBe(true);
+        expect(() => encoder.finish(196_606)).toThrow('it would pass its size limit');
+        expect(encoder.finish(196_605).length).toBe(limit);
+    });
+
+    it('never ends a delay with a continuation frame shorter than browsers show: 65,536 is 65,534 + 2', () => {
+        const encoder = start();
+        encoder.addFrame(pageFrame(W, H, 0), 0);
+        expect(decodeGif(encoder.finish(65_536)).frames.map(f => f.delayCs)).toEqual([65_534, 2]);
+    });
+
     it('gives a frame in colours the first frame lacks a colour table of its own, and counts it', () => {
         const first = pageFrame(W, H, 0);
         const later = Uint8Array.from(first);

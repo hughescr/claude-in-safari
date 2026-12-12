@@ -17,7 +17,10 @@
  * `'wasm-unsafe-eval'`) — is `not_supported` with `requires:
  * 'gif_encoder_bundle'` (a misbuilt or misinstalled extension); a failure
  * once it runs is `internal_error` naming what the worker was asked to do
- * (`data.phase`), and every later request fails with it.
+ * (`data.phase`; `wait for the next frame` when it fails with no request in
+ * flight), every later request fails with it, and the recording is told at
+ * once ({@link GifEncodeSession.onFailure}). Releasing the worker on purpose
+ * (`close`) is not a failure.
  *
  * Every request waits at most {@link GIF_WORKER_REQUEST_TIMEOUT_MS} for its
  * reply, a request that has the worker decode a capture included. A worker
@@ -69,8 +72,14 @@ export interface GifEncodeSession {
     addFrameImage:          (image: GifFrameImage, atCs: number) => Promise<GifFrameOutcome>
     /** The GIF's bytes as they would be if the recording ended at `endCs`; frames may follow. */
     finish:                 (endCs: number) => Promise<Uint8Array>
-    /** Release the encoder; idempotent, and safe after a failure. */
+    /** Release the encoder; idempotent, and safe after a failure. Releasing it is not a failure. */
     close:                  () => void
+    /**
+     * Have `listener` told, once, when the encoder fails, whether or not a
+     * request was in flight (a worker that dies while waiting for the next
+     * frame); at once when it has already failed.
+     */
+    onFailure:              (listener: (failure: InternalError) => void) => void
 }
 
 /** Starts recordings' encoders. Production: {@link buildWorkerGifEncoder}; tests inject their own. */
@@ -212,17 +221,19 @@ function expectReply<T extends GifWorkerReply['type']>(reply: GifWorkerReply, ty
  * the one before has settled), each waiting at most
  * {@link GIF_WORKER_REQUEST_TIMEOUT_MS}. A worker `error` or `messageerror`
  * event, an `error` reply, or a request that gets no reply in time, fails the
- * request in flight and every later one, and terminates the worker.
+ * request in flight and every later one, terminates the worker, and tells the
+ * {@link GifEncodeSession.onFailure} listener.
  */
 class WorkerSession implements GifEncodeSession {
     readonly #worker:       GifWorkerLike;
     readonly #startTimeout: GifWorkerHost['startTimeout'];
 
-    #pending: PendingRequest | undefined;
-    #failure: InternalError | undefined;
+    #pending:  PendingRequest | undefined;
+    #failure:  InternalError | undefined;
+    #listener: ((failure: InternalError) => void) | undefined;
     #closed = false;
     #terminated = false;
-    #decode:  DecodeSupport = { available: false, missing: 'an answer to open' };
+    #decode:   DecodeSupport = { available: false, missing: 'an answer to open' };
 
     public constructor(worker: GifWorkerLike, startTimeout: GifWorkerHost['startTimeout']) {
         this.#worker = worker;
@@ -337,12 +348,27 @@ class WorkerSession implements GifEncodeSession {
         this.#terminate();
     }
 
-    /** Make `failure` what every later request fails with, fail the request in flight with it, and stop the worker. */
+    public onFailure(listener: (failure: InternalError) => void): void {
+        this.#listener = listener;
+        if(this.#failure !== undefined) {
+            listener(this.#failure);
+        }
+    }
+
+    /**
+     * Make `failure` what every later request fails with, fail the request in
+     * flight with it, stop the worker, and tell the listener, unless the
+     * encoder was released on purpose first.
+     */
     #fail(failure: InternalError, pending: PendingRequest | undefined = this.#pending): void {
+        const first = this.#failure === undefined && !this.#closed;
         this.#failure ??= failure;
         this.#pending = undefined;
         pending?.reject(failure);
         this.#terminate();
+        if(first) {
+            this.#listener?.(failure);
+        }
     }
 
     #terminate(): void {
