@@ -2,15 +2,22 @@
 
 The `gif_creator` encoder, a WebAssembly module embedded in `gif-worker.js` in
 the Safari extension, is built from `wasm/gif-encoder/` and compiles in these
-Rust crates (versions as `wasm/gif-encoder/Cargo.lock` pins them). `gif` and
-`weezl` are offered under MIT OR Apache-2.0; they are used here under the MIT
-licence.
+Rust crates (versions as `wasm/gif-encoder/Cargo.lock` pins them). Those
+offered under a choice of licences that includes MIT are used here under the
+MIT licence. `fdeflate` (the capture pass's inflater) and `simd-adler32`
+after it in the table are there for decoding captures: they are `fdeflate`
+and its dependency. Crates the encoder uses only in its tests are not
+compiled into the module and are not listed: `png` and `miniz_oxide`, the
+references its PNG reading is checked against, and `gif` and `weezl`, the
+references its own GIF writer and LZW encoder are checked against. Where a
+crate's MIT licence file carries no copyright line, the copyright holders are
+its authors as its manifest names them.
 
 | Crate | Version | Licence | Copyright |
 | --- | --- | --- | --- |
-| [`gif`](https://crates.io/crates/gif) | 0.14.2 | MIT (of MIT OR Apache-2.0) | Copyright (c) 2015 nwin |
-| [`weezl`](https://crates.io/crates/weezl) | 0.1.12 | MIT (of MIT OR Apache-2.0) | Copyright (c) HeroicKatora 2020 |
 | [`color_quant`](https://crates.io/crates/color_quant) | 1.1.0 | MIT | Copyright (c) 2016 PistonDevelopers |
+| [`fdeflate`](https://crates.io/crates/fdeflate) | 0.3.7 | MIT (of MIT OR Apache-2.0) | The image-rs Developers |
+| [`simd-adler32`](https://crates.io/crates/simd-adler32) | 0.3.10 | MIT | Copyright (c) [2021] [Marvin Countryman] |
 
 The module also contains parts of the Rust standard library that the pinned
 toolchain (`wasm/gif-encoder/rust-toolchain.toml`) builds against (`core`,

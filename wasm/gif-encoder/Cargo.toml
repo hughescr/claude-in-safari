@@ -11,7 +11,19 @@ crate-type = ["cdylib"]
 
 [dependencies]
 color_quant = "1.1.0"
+fdeflate = "0.3.7"
+
+# The references the capture pass's PNG reading is tested against (a PNG
+# decoder, and an inflater that is not `fdeflate` for the deflate streams the
+# tests build by hand); not in the shipped module.
+[dev-dependencies]
+miniz_oxide = "0.8.9"
+png = "0.18.1"
+# The references the GIF writer and its LZW are tested against (the decoder
+# the stream's tests read GIFs with is the `gif` crate's); not in the shipped
+# module.
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
+weezl = "0.1.12"
 
 [profile.release]
 opt-level = 3
