@@ -3,7 +3,7 @@
  * while it runs, and the summary the preload prints at the end.
  *
  * The harness records, in this one module:
- *   - every real front-app activation ({@link recordActivation}) and every
+ *   - every real foreground switch ({@link recordActivation}) and every
  *     foreground probe that found the wanted state already there, so needed
  *     none ({@link recordForegroundAlreadyRight});
  *   - every page load: from the `navigate` call until the page is ready
@@ -45,10 +45,10 @@ export function elapsedMs(startedAt: number): number {
     return Math.round(performance.now() - startedAt);
 }
 
-/** A real activation of `app` (the probe did not already show it) took `ms`. */
-export function recordActivation(app: string, ms: number): void {
+/** A real foreground switch, described by `what` (the probe did not already show the wanted state), took `ms`. */
+export function recordActivation(what: string, ms: number): void {
     activationMs.push(ms);
-    breadcrumb(`foreground: ${app} brought to the front in ${ms.toString()} ms`);
+    breadcrumb(`foreground: ${what} in ${ms.toString()} ms`);
 }
 
 /** A foreground probe showed the wanted state already, so no activation was made. */
@@ -78,7 +78,7 @@ function seconds(ms: number): string {
 }
 
 /**
- * Print the run's timing summary: the time in tests, in front-app activations
+ * Print the run's timing summary: the time in tests, in foreground switches
  * (and how many probes needed none), in page loads, and the slowest tests.
  * Prints nothing when no test ran (a skipped run).
  */
@@ -90,7 +90,7 @@ export function printTimingSummary(): void {
     const lines = [
         `[${ts()}] ── timing summary`,
         `  tests:                  ${testTimes.length.toString()}, ${seconds(total(testTimes.map(test => test.ms)))}`,
-        `  front-app activations:  ${activationMs.length.toString()}, ${seconds(total(activationMs))}`
+        `  foreground switches:    ${activationMs.length.toString()}, ${seconds(total(activationMs))}`
         + ` (${probesAlreadyRight.toString()} probes found the foreground already right)`,
         `  page loads:             ${pageLoadMs.length.toString()}, ${seconds(total(pageLoadMs))}`,
         `  slowest ${slowest.length.toString()} tests:`,

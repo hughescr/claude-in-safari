@@ -29,23 +29,24 @@
  *
  * ## Dual-path parameterization
  *
- * Which mouse path fires depends on which app is frontmost, so every mouse
- * and keyboard case runs under BOTH foreground states via the harness's
- * `ensureForeground(...)`, which proves the state before the call (frontmost
- * process AND the owner of the topmost window, the product's predicate input:
- * one probe, and an activation only when the probe does not already show the
- * state) and fails the test as a foreground-switch failure when it cannot be
- * established. The cases of each foreground state are registered together, in
- * a nested `describe` per state (`perForeground`), so the front app changes
- * about once per block rather than once per case:
+ * Which mouse path fires depends on whether Safari owns the topmost on-screen
+ * window, so every mouse and keyboard case runs under BOTH Safari placements
+ * via the harness's `ensureForeground(...)`, which proves the state before the
+ * call (frontmost process AND the owner of the topmost window, the product's
+ * predicate input: one probe, and a switch only when the probe does not
+ * already show the state) and fails the test as a foreground-switch failure
+ * when it cannot be established. The cases of each placement are registered
+ * together, in a nested `describe` per placement (`perForeground`), so Safari
+ * is brought to the front or hidden about once per block rather than once per
+ * case:
  *
  *   - Safari frontmost → `method === 'native'`, page events `isTrusted: true`.
- *   - Finder frontmost → mouse: no `method`, page events `isTrusted: false`;
+ *   - Safari hidden → mouse: no `method`, page events `isTrusted: false`;
  *     keyboard: typing and plain keys still land, trusted (command-key chords
  *     are not run in this state: the contract does not promise them). The
  *     keyboard cases first give #k1 the keyboard focus with a click under
- *     Safari, then move Safari to the background (see `prepareK1`), so each
- *     of them switches the front app twice.
+ *     Safari in front, then hide Safari (see `prepareK1`), so each of them
+ *     switches the placement twice.
  *
  * Fixtures: `e2e/harness/fixture-server.ts` (`/click` records mouse events with
  * coordinates and modifier flags; `/modkeys` records key events; `/swatch`
@@ -73,7 +74,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { expect } from 'bun:test';
+import { afterAll, expect } from 'bun:test';
 import {
     expectOk,
     expectToolError,
@@ -85,13 +86,14 @@ import {
 import {
     describeForeground,
     ensureForeground,
-    type ForegroundApp,
+    type SafariPlacement,
     type ForegroundState,
     foregroundState,
     gatedDescribe,
     gatedIt,
     getBaseUrl,
     getClient,
+    showSafariIfHidden,
     withTab
 } from '../harness/context';
 import type { ToolResult } from '../harness/mcp-client';
@@ -114,15 +116,15 @@ function delay(ms: number): Promise<void> {
 interface PathCase {
     /** Human label for the test name + breadcrumb. */
     label:        string
-    /** App the harness brings frontmost before the tool call. */
-    app:          ForegroundApp
+    /** Where the harness puts Safari before the tool call. */
+    placement:    SafariPlacement
     /** True iff this state is expected to take the trusted native mouse path. */
     expectNative: boolean
 }
 
 const PATH_CASES: readonly PathCase[] = [
-    { label: 'Safari frontmost (native)',    app: 'safari', expectNative: true },
-    { label: 'Finder frontmost (synthetic)', app: 'finder', expectNative: false },
+    { label: 'Safari frontmost (native)',  placement: 'front',  expectNative: true },
+    { label: 'Safari hidden (synthetic)',  placement: 'hidden', expectNative: false },
 ];
 
 /**
@@ -130,12 +132,15 @@ const PATH_CASES: readonly PathCase[] = [
  * a nested `describe` named after the case. Bun runs each `describe`
  * contiguously, so all of one foreground's tests run together and the front
  * app changes about once per block, not once per test (each test still proves
- * its foreground first, through `ensureForeground`).
+ * its foreground first, through `ensureForeground`). A block that hid Safari
+ * makes it visible again when it ends, so the tests after it, which need no
+ * particular placement, do not run against a hidden Safari.
  */
 function perForeground<Case extends { label: string }>(cases: readonly Case[], register: (foregroundCase: Case) => void): void {
     for(const foregroundCase of cases) {
         gatedDescribe(foregroundCase.label, () => {
             register(foregroundCase);
+            afterAll(showSafariIfHidden);
         });
     }
 }
@@ -146,7 +151,7 @@ let lastForeground: ForegroundState | undefined;
 /**
  * Assert the mouse-path discriminator matches the foreground state: Safari
  * frontmost (with the test tab in the front window) MUST take the trusted path
- * (`method === 'native'`); Finder frontmost MUST fall through to the
+ * (`method === 'native'`); Safari hidden MUST fall through to the
  * synthetic path, which sets no `method`. The message carries the foreground
  * the harness verified just before the call.
  */
@@ -162,8 +167,9 @@ function expectPathMethod(data: unknown, expectNative: boolean): void {
 }
 
 /**
- * Run one `computer` call with `pathCase.app` frontmost; return its ok payload.
- * `ensureForeground` proves that foreground right before the call (activating
+ * Run one `computer` call with Safari placed as `pathCase.placement` says;
+ * return its ok payload.
+ * `ensureForeground` proves that foreground right before the call (switching
  * only when its probe does not already show it) and fails the test as a
  * foreground-switch failure when it cannot be established, so a wrong path
  * seen afterwards is the product's (or a change of foreground between the
@@ -171,7 +177,7 @@ function expectPathMethod(data: unknown, expectNative: boolean): void {
  * verified state for).
  */
 async function computerUnder(pathCase: PathCase, args: Record<string, unknown>): Promise<unknown> {
-    lastForeground = ensureForeground(pathCase.app);
+    lastForeground = ensureForeground(pathCase.placement);
     const res = await getClient().callTool('computer', args);
     return expectOk(res);
 }
@@ -746,7 +752,7 @@ function sharedClickTab(page: SharedPage): ClickTab {
 /**
  * Drive one mouse fast-path tool under one foreground state.
  *
- * Gets a tab showing /click from `clickTab`, brings `pathCase.app` frontmost,
+ * Gets a tab showing /click from `clickTab`, places Safari as `pathCase.placement` says,
  * issues the tool call, asserts the method discriminator for the state, then
  * runs `verify(tabId, data)` for the success-field + side-effect checks.
  */
@@ -771,7 +777,7 @@ async function runMousePathCase(
 function computerHoverTest(pathCase: PathCase): void {
     gatedIt(`hover over a ref fires mouseover/mouseenter/mousemove on it — ${pathCase.label}`, async () => {
         await runMousePathCase(
-            newClickTab(`${getBaseUrl()}/click?case=hover-${pathCase.app}`),
+            newClickTab(`${getBaseUrl()}/click?case=hover-${pathCase.placement}`),
             pathCase,
             ref => ({ action: 'hover', ref }),
             async (tabId, data) => {
@@ -1122,13 +1128,13 @@ interface KeyRecord {
  * deliver them (command-key chords are the exception: Safari frontmost only).
  */
 interface KeyboardCase {
-    label: string
-    app:   ForegroundApp
+    label:     string
+    placement: SafariPlacement
 }
 
 const KEYBOARD_CASES: readonly KeyboardCase[] = [
-    { label: 'Safari frontmost', app: 'safari' },
-    { label: 'Safari in the background (Finder frontmost)', app: 'finder' },
+    { label: 'Safari frontmost', placement: 'front' },
+    { label: 'Safari hidden',    placement: 'hidden' },
 ];
 
 gatedDescribe('computer keyboard on one /modkeys page (e2e)', () => {
@@ -1137,7 +1143,7 @@ gatedDescribe('computer keyboard on one /modkeys page (e2e)', () => {
         computerTypeTest(page, keyCase);
         computerKeyTabTest(page, keyCase);
         // Safari frontmost only: the contract promises a command-key chord takes effect only while Safari is the active app.
-        if(keyCase.app === 'safari') {
+        if(keyCase.placement === 'front') {
             computerKeyChordTest(page, keyCase);
         }
         computerKeyRepeatTest(page, keyCase);
@@ -1183,7 +1189,7 @@ type KeyDiagnostics = Record<string, unknown>;
 
 /**
  * Put the OS keyboard focus in #k1, holding `value` with the caret at its
- * end, then bring `keyCase.app` frontmost.
+ * end, then place Safari as `keyCase.placement` says.
  *
  * A script `focus()` sets `document.activeElement` but need not move the OS
  * keyboard focus into the page (for example when Safari's own UI, such as a
@@ -1192,8 +1198,8 @@ type KeyDiagnostics = Record<string, unknown>;
  * Safari frontmost (the trusted native click, which makes the page the
  * window's keyboard target), and the page must then report
  * `document.hasFocus()` and #k1 active, a precondition this asserts with the
- * states in the message. Only then does the background case bring Finder
- * frontmost: Safari keeps its focused field while in the background.
+ * states in the message. Only then does the hidden case hide Safari: Safari
+ * keeps its focused field while hidden.
  *
  * The page state after the script `focus()` alone is recorded (and printed) so
  * a run shows whether it would have given the page the keyboard focus.
@@ -1204,7 +1210,7 @@ async function prepareK1(tabId: number, value: string, keyCase: KeyboardCase): P
     // eslint-disable-next-line no-console -- e2e diagnosis breadcrumb: does a script focus() alone give the page the keyboard?
     console.error(`  ↳ keyboard precondition: after a script focus() of #k1 the page has hasFocus=${String(afterScriptFocus.hasFocus)}, active=${afterScriptFocus.activeElement}`);
 
-    ensureForeground('safari');
+    ensureForeground('front');
     const ref = await refByElementId(tabId, 'k1');
     const click = expectOk(await getClient().callTool('computer', { action: 'left_click', ref, tabId })) as { method?: unknown };
     await readBackString(tabId, '(document.getElementById("k1").setSelectionRange(document.getElementById("k1").value.length, document.getElementById("k1").value.length), "ok")');
@@ -1215,7 +1221,7 @@ async function prepareK1(tabId: number, value: string, keyCase: KeyboardCase): P
         `precondition: a native click on #k1 with Safari frontmost gives #k1 the keyboard focus; ${JSON.stringify(diag)}`
     ).toEqual({ clickMethod: 'native', activeElement: 'k1', hasFocus: true, k1: value, keys: [] });
 
-    diag.foregroundBeforeCall = describeForeground(ensureForeground(keyCase.app));
+    diag.foregroundBeforeCall = describeForeground(ensureForeground(keyCase.placement));
     return diag;
 }
 
@@ -1358,7 +1364,7 @@ function computerOutsideViewportRefusedTest(pathCase: PathCase): void {
     gatedIt(`a left_click outside the viewport is refused and switches no tab — ${pathCase.label}`, async () => {
         await withTab(
             async backTab => withTab(async frontTab => expectOutsideViewportRefused(pathCase, backTab, frontTab), `${getBaseUrl()}/basic`),
-            `${getBaseUrl()}/click?case=outside-${pathCase.app}`
+            `${getBaseUrl()}/click?case=outside-${pathCase.placement}`
         );
     });
 }
@@ -1367,7 +1373,7 @@ function computerOutsideViewportRefusedTest(pathCase: PathCase): void {
 async function expectOutsideViewportRefused(pathCase: PathCase, backTab: number, frontTab: number): Promise<void> {
     await waitForTitle(backTab, 'E2E Click');
     await waitForTitle(frontTab, 'E2E Basic Page');
-    lastForeground = ensureForeground(pathCase.app);
+    lastForeground = ensureForeground(pathCase.placement);
     const res = await getClient().callTool('computer', { action: 'left_click', coordinate: [10, -5], tabId: backTab });
     const data = expectToolError(res, 'invalid_params') as { coordinate?: unknown, viewport?: unknown };
     expect(res.text).toContain('computer.left_click: coordinate (10, -5) is outside the viewport');

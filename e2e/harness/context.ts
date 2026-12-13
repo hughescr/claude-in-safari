@@ -302,43 +302,46 @@ export function gatedItUnless(
 // The mouse fast-path tools (left_click, right_click, double_click,
 // triple_click, hover, scroll, left_click_drag) deliver via TWO code paths:
 //
-//   * NATIVE  (trusted CGEvent HID-tap) when Safari is the key/frontmost
+//   * NATIVE  (trusted CGEvent HID-tap) when Safari owns the topmost on-screen
 //     window AND the front Safari window's current-tab URL matches the target
 //     tab — result carries `method: "native"`.
 //   * SYNTHETIC (JS `isTrusted:false` DOM events) on ANY predicate miss —
-//     e.g. when Safari is NOT frontmost. The synthetic path sets NO `method`
-//     field at all (only the `type` action's JS fallback sets a `method`).
+//     e.g. when Safari owns no on-screen window. The synthetic path sets NO
+//     `method` field at all (only the `type` action's JS fallback sets a
+//     `method`).
 //
-// To regression-guard BOTH paths (and the just-fixed focus-dependent
-// result-shape bug, where the two paths must now return IDENTICAL success
-// fields), the tests must DETERMINISTICALLY control which app is frontmost
-// rather than testing whichever path happens to match the run-time
-// foreground. This block is that control.
+// To regression-guard BOTH paths (and the focus-dependent result-shape bug,
+// where the two paths must return IDENTICAL success fields), the tests must
+// DETERMINISTICALLY control where Safari is rather than testing whichever path
+// happens to match the run-time foreground. This block is that control: Safari
+// either in front (activated) or hidden (System Events hides its process, so
+// whatever was behind it becomes frontmost and Safari owns no on-screen
+// window; AppleScript still sees its windows and tabs, so tabs stay
+// addressable).
 //
 // IMPORTANT: the production DISPATCHER must NEVER raise/activate Safari (a hard
 // architectural rule — passive gating only). The TEST HARNESS legitimately may,
 // because it is not on the tool's hot path; it is setting up the environment a
 // real user's foreground would otherwise determine. Nothing here runs inside
-// the connector — it is pure local `osascript` (AppleScript `activate`, JXA).
+// the connector — it is pure local `osascript` (AppleScript `activate`,
+// System Events `visible`, JXA).
 
-/** The two foreground states the dual-path tests exercise. */
-export type ForegroundApp = 'safari' | 'finder';
+/** The two states of Safari the dual-path tests exercise: `front` (frontmost, its window on top) and `hidden` (the harness hid it). */
+export type SafariPlacement = 'front' | 'hidden';
 
 /**
- * macOS process names (as `System Events` reports them via
- * the name of the process whose `frontmost` is true). These are the literal
- * strings the poll compares against — they are NOT the bundle display names.
+ * Safari's process name, as `System Events` reports it for the frontmost
+ * process and as CoreGraphics reports the owner of its windows. This is the
+ * literal string the poll compares against — it is NOT a bundle display name.
  */
-const APP_PROCESS_NAME: Readonly<Record<ForegroundApp, string>> = {
-    safari: 'Safari',
-    finder: 'Finder',
-};
+const SAFARI_PROCESS_NAME = 'Safari';
 
 /**
- * Budget for bringing an app frontmost. Generous enough to ride out a Space
- * switch or a momentarily-busy WindowServer, but bounded so a wedged/denied
- * Automation grant FAILS FAST with a clear remediation rather than hanging.
- * (The suite has a history of harness hangs; never block unboundedly here.)
+ * Budget for establishing a {@link SafariPlacement}. Generous enough to ride
+ * out a Space switch or a momentarily-busy WindowServer, but bounded so a
+ * wedged/denied Automation grant FAILS FAST with a clear remediation rather
+ * than hanging. (The suite has a history of harness hangs; never block
+ * unboundedly here.)
  */
 const FOREGROUND_TIMEOUT_MS = 7000;
 
@@ -376,7 +379,7 @@ function runOsascript(script: string, timeoutMs: number, language: 'AppleScript'
 
 /**
  * A short human reason a `Bun.spawnSync` invocation failed: timeout, signal, or
- * a non-zero exit. Pulled out so {@link runOsascript} / {@link activateAppFront}
+ * a non-zero exit. Pulled out so {@link runOsascript} / {@link establishPlacement}
  * stay flat (no nested ternaries).
  */
 function failureReason(
@@ -466,53 +469,58 @@ export function describeForeground(state: ForegroundState): string {
 }
 
 /**
- * True when `state` is the foreground `app` means for the product:
- *   - `safari`: Safari is the frontmost process AND owns the topmost window
+ * True when `state` is the `placement` means for the product. A probe that
+ * failed (`undefined`) never matches.
+ *   - `front`: Safari is the frontmost process AND owns the topmost window
  *     (the native mouse predicate's precondition);
- *   - `finder`: Finder is the frontmost process AND Safari does NOT own the
- *     topmost window (so the native mouse predicate must miss). Finder being
- *     frontmost is not enough on its own: until a Finder window is ordered in
- *     above Safari's, Safari's window is still on top.
+ *   - `hidden`: Safari is NOT the frontmost process and does NOT own the
+ *     topmost window (so the native mouse predicate must miss). The topmost
+ *     window may belong to any other app, or to none (`""`: an empty desktop).
  */
-function foregroundMatches(app: ForegroundApp, state: ForegroundState): boolean {
-    if(state.frontmost !== APP_PROCESS_NAME[app] || state.topWindowOwner === undefined) {
+function foregroundMatches(placement: SafariPlacement, state: ForegroundState): boolean {
+    if(state.frontmost === undefined || state.topWindowOwner === undefined) {
         return false;
     }
-    const safariOnTop = state.topWindowOwner === APP_PROCESS_NAME.safari;
-    return app === 'safari' ? safariOnTop : !safariOnTop;
+    const safariFront = state.frontmost === SAFARI_PROCESS_NAME;
+    const safariOnTop = state.topWindowOwner === SAFARI_PROCESS_NAME;
+    return placement === 'front' ? safariFront && safariOnTop : !safariFront && !safariOnTop;
 }
 
-/** The error for a foreground `app` that could not be established; `seen` is the last read. */
-function foregroundSwitchError(app: ForegroundApp, seen: ForegroundState): Error {
-    const need = app === 'safari'
+/**
+ * The error for a `placement` that could not be established; `seen` is the
+ * last read, `scriptError` the failure of the `osascript` that was to switch
+ * it, when that is what failed.
+ */
+function foregroundSwitchError(placement: SafariPlacement, seen: ForegroundState, scriptError?: Error): Error {
+    const need = placement === 'front'
         ? 'Safari frontmost with its window on top'
-        : 'Finder frontmost with a non-Safari window above Safari\'s';
-    const finderNote = app === 'finder' && seen.frontmost === APP_PROCESS_NAME.finder
-        ? 'Finder is frontmost but shows no window above Safari\'s even after the harness opened one. '
-        : '';
+        : 'Safari hidden (not frontmost, owning no topmost window)';
+    const scriptNote = scriptError === undefined ? '' : ` The switch script failed: ${scriptError.message}.`;
     return new Error(
         `foreground switch failed: could not establish ${need} within `
-        + `${String(FOREGROUND_TIMEOUT_MS)}ms — last seen ${describeForeground(seen)}. ${finderNote}`
-        + 'If a probe failed: is Automation permission granted to the terminal? '
-        + '(System Settings → Privacy & Security → Automation → '
-        + 'your terminal → System Events, and the app being activated.)'
+        + `${String(FOREGROUND_TIMEOUT_MS)}ms — last seen ${describeForeground(seen)}.${scriptNote} `
+        + 'Automation permission is needed for the terminal running the suite: for System Events '
+        + '(it reads the frontmost process and hides Safari) and for Safari (activate). '
+        + '(System Settings → Privacy & Security → Automation → your terminal.)',
+        scriptError === undefined ? undefined : { cause: scriptError }
     );
 }
 
-/** Kill timeout for one {@link activateApp} `osascript` run. */
+/** Kill timeout for one `osascript` run that activates, hides or un-hides an app. */
 const ACTIVATE_TIMEOUT_MS = 4000;
 
 /**
  * Bring the app `name` frontmost with `tell application "<name>" to activate`.
  *
- * This is the one way the harness activates an app. `open -a <app>` is not
- * used: Launch Services sends the app a "reopen" event, and Safari answers it
- * with a new blank window when it has none (the suite often leaves it with
- * none), while an Apple Event `activate` creates no window. It is an Apple
+ * This is the one way the harness activates an app, and it un-hides a hidden
+ * app. `open -a <app>` is not used: Launch Services sends the app a "reopen"
+ * event, and Safari answers it with a new blank window when it has none (the
+ * suite often leaves it with none), while an Apple Event `activate` creates
+ * no window. It is an Apple
  * Event to that app, so the terminal running the suite needs Automation
  * permission for it (System Settings → Privacy & Security → Automation): macOS
- * asks once, the first time, per terminal and app. Safari and Finder are the
- * apps the suite drives; the app restored at teardown ({@link restoreFrontmostApp})
+ * asks once, the first time, per terminal and app. Safari is the app the suite
+ * brings to the front; the app restored at teardown ({@link restoreFrontmostApp})
  * is whichever was frontmost, usually the terminal itself. An app that is not
  * running is launched by the same call.
  *
@@ -524,109 +532,115 @@ function activateApp(name: string): void {
 }
 
 /**
- * How long a freshly activated Finder gets to order in a window it already
- * has (one on the current Space) before the harness opens one itself.
+ * AppleScript: hide Safari's process. Whatever app was behind it becomes
+ * frontmost and Safari owns no on-screen window; AppleScript still counts
+ * Safari's windows and tabs, so tabs stay addressable. An Apple Event to
+ * System Events, which the foreground probe already needs the Automation
+ * permission for.
  */
-const FINDER_WINDOW_GRACE_MS = 1000;
+const HIDE_SAFARI_SCRIPT = `tell application "System Events" to set visible of process ${JSON.stringify(SAFARI_PROCESS_NAME)} to false`;
+
+/** AppleScript: un-hide Safari's process without activating it. */
+const UNHIDE_SAFARI_SCRIPT = `tell application "System Events" to set visible of process ${JSON.stringify(SAFARI_PROCESS_NAME)} to true`;
 
 /**
- * AppleScript: open one Finder window and print its id. `make new Finder
- * window` opens it on the current Space (the user's "new Finder windows show"
- * folder), `activate` brings Finder forward with it, and the id is what
- * {@link closeOpenedFinderWindows} closes at teardown. An Apple Event to
- * Finder, so it needs the Automation permission for Finder that
- * {@link activateApp} already needs.
+ * True while the harness has hidden Safari ({@link hideSafari}) and has not
+ * yet made it visible again. Set BEFORE the hide runs, so a hide that failed
+ * part-way is still undone at teardown; cleared only once Safari is known
+ * visible: after a successful activation ({@link activateSafariFront}) or
+ * un-hide ({@link showSafariIfHidden}).
  */
-const OPEN_FINDER_WINDOW_SCRIPT = [
-    'tell application "Finder"',
-    'set newWindow to make new Finder window',
-    'activate',
-    'return id of newWindow',
-    'end tell',
-].join('\n');
-
-/** Ids of the Finder windows the harness opened ({@link openFinderWindow}); it closes exactly these at teardown. */
-const openedFinderWindowIds: number[] = [];
-
-/** True when Finder is frontmost but Safari's window is still the topmost one: Finder shows no window above it. */
-function finderNeedsWindow(state: ForegroundState): boolean {
-    return state.frontmost === APP_PROCESS_NAME.finder && state.topWindowOwner === APP_PROCESS_NAME.safari;
-}
+let harnessHidSafari = false;
 
 /**
- * Open one Finder window ({@link OPEN_FINDER_WINDOW_SCRIPT}) and remember its
- * id. `activate` on a Finder with no window gives it none, so the "Finder
- * frontmost" foreground needs this one. A window the user already had open is
- * never recorded here, so it is never closed.
+ * Hide Safari ({@link HIDE_SAFARI_SCRIPT}) and remember that the harness did,
+ * so every path that leaves a hidden scenario can make it visible again.
  *
- * @throws on a failed `osascript` or an id that does not parse.
+ * @throws on a failed `osascript` (timeout, denied Automation).
  */
-function openFinderWindow(): void {
-    const reported = runOsascript(OPEN_FINDER_WINDOW_SCRIPT, ACTIVATE_TIMEOUT_MS);
-    if(!/^\d{1,15}$/.test(reported)) {
-        throw new Error(`opening a Finder window did not report its id (got "${reported}")`);
-    }
-    openedFinderWindowIds.push(Number(reported));
+function hideSafari(): void {
+    harnessHidSafari = true;
+    runOsascript(HIDE_SAFARI_SCRIPT, ACTIVATE_TIMEOUT_MS);
 }
 
 /**
- * Close the Finder windows {@link openFinderWindow} opened, by id, and forget
- * them. Best-effort: a window already closed by hand, or a failed
- * `osascript`, is ignored; no other Finder window is touched.
+ * Bring Safari frontmost ({@link activateApp}), which also un-hides it, and
+ * forget that the harness hid it.
+ *
+ * @throws on a failed `osascript`; Safari then still counts as hidden by the harness.
  */
-function closeOpenedFinderWindows(): void {
-    for(const id of openedFinderWindowIds.splice(0)) {
-        try {
-            // `id` is a number the harness parsed itself, so it is safe to embed.
-            runOsascript(`tell application "Finder" to close (every Finder window whose id is ${id.toString()})`, ACTIVATE_TIMEOUT_MS);
-        } catch{
-            // best-effort — never fail teardown on a close hiccup.
-        }
+function activateSafariFront(): void {
+    activateApp(SAFARI_PROCESS_NAME);
+    harnessHidSafari = false;
+}
+
+/**
+ * If the harness hid Safari, make it visible without bringing it frontmost
+ * ({@link UNHIDE_SAFARI_SCRIPT}), so the app restored to the front after it
+ * (usually the terminal) keeps the front. When that script fails, Safari is
+ * activated instead, which also un-hides it. Best-effort: swallows all
+ * failures, and a Safari the harness did not hide is never touched. Cheap
+ * (no `osascript`) when the harness has not hidden it.
+ *
+ * The end of every hidden scenario (`perForeground` in the input tests) and
+ * the suite teardown ({@link restoreFrontmostApp}) call this, so the tests
+ * that need no particular placement never run against a hidden Safari.
+ */
+export function showSafariIfHidden(): void {
+    if(!harnessHidSafari) {
+        return;
+    }
+    try {
+        runOsascript(UNHIDE_SAFARI_SCRIPT, ACTIVATE_TIMEOUT_MS);
+        harnessHidSafari = false;
+        return;
+    } catch{
+        // fall through to the activation below.
+    }
+    try {
+        activateSafariFront();
+    } catch{
+        // best-effort — never fail teardown on an un-hide hiccup.
     }
 }
 
 /**
- * Bring `app` frontmost and POLL until the foreground is what `app` means for
- * the product ({@link foregroundMatches}) on two consecutive reads, then
+ * Put Safari in `placement` and POLL until the foreground is what it means
+ * for the product ({@link foregroundMatches}) on two consecutive reads, then
  * return what was seen. FAIL-FAST with a clear, actionable error if that does
  * not happen within {@link FOREGROUND_TIMEOUT_MS} — NEVER hang, and never let
  * a failed switch surface later as a wrong-path assertion.
  *
- * Activation is {@link activateApp} (no window is created); for Finder, when
- * it is frontmost but shows no window above Safari's after
- * {@link FINDER_WINDOW_GRACE_MS}, one Finder window is opened
- * ({@link openFinderWindow}, closed again by {@link restoreFrontmostApp}). Frontmost
- * detection uses `System Events` and the window order uses CoreGraphics (no
- * permission needed), both read by one `osascript` per poll
- * ({@link foregroundState}).
+ * `front` is {@link activateSafariFront} (no window is created); `hidden` is
+ * {@link hideSafari}. Frontmost detection uses `System Events` and the window
+ * order uses CoreGraphics (no permission needed), both read by one `osascript`
+ * per poll ({@link foregroundState}).
  *
  * @throws if the foreground cannot be established in time.
  */
-function activateAppFront(app: ForegroundApp): ForegroundState {
-    activateApp(APP_PROCESS_NAME[app]);
+function establishPlacement(placement: SafariPlacement): ForegroundState {
+    try {
+        if(placement === 'front') {
+            activateSafariFront();
+        } else {
+            hideSafari();
+        }
+    } catch (err) {
+        throw foregroundSwitchError(placement, foregroundState(), err instanceof Error ? err : new Error(JSON.stringify(err)));
+    }
 
-    const started = Date.now();
-    const deadline = started + FOREGROUND_TIMEOUT_MS;
+    const deadline = Date.now() + FOREGROUND_TIMEOUT_MS;
     // Two consecutive matching reads: a single read can catch the transition
-    // (process switched, window not yet ordered in) and pass by chance.
+    // (process switched, window not yet ordered in or out) and pass by chance.
     let consecutive = 0;
-    let finderWindowTried = false;
     while(true) {
         const seen = foregroundState();
-        consecutive = foregroundMatches(app, seen) ? consecutive + 1 : 0;
+        consecutive = foregroundMatches(placement, seen) ? consecutive + 1 : 0;
         if(consecutive >= 2) {
             return seen;
         }
         if(Date.now() >= deadline) {
-            throw foregroundSwitchError(app, seen);
-        }
-        if(!finderWindowTried && app === 'finder' && Date.now() - started >= FINDER_WINDOW_GRACE_MS && finderNeedsWindow(seen)) {
-            // Finder has had its grace to order a window in and has none above
-            // Safari's: open one (once per switch).
-            finderWindowTried = true;
-            openFinderWindow();
-            consecutive = 0;
-            continue;
+            throw foregroundSwitchError(placement, seen);
         }
         // Blocking sleep is acceptable here: the foreground transition MUST
         // complete before the test issues its tool call, and the whole loop is
@@ -636,54 +650,55 @@ function activateAppFront(app: ForegroundApp): ForegroundState {
 }
 
 /**
- * PROVE the foreground is what `app` means for the product
+ * PROVE the foreground is what `placement` means for the product
  * ({@link foregroundMatches}) before a test acts, and return what was seen.
  *
  * One probe first ({@link foregroundState}: one `osascript`). When it already
- * shows that state, nothing is activated: the state was established by an
- * earlier activation (two consecutive matching reads) and this read shows it
- * still holds. Otherwise {@link activateAppFront} brings `app` frontmost and
- * polls until two consecutive reads match, or FAILS the test as a
- * "foreground switch failed". Every real activation is logged with its time;
+ * shows that state, nothing is switched: the state was established by an
+ * earlier switch (two consecutive matching reads) and this read shows it
+ * still holds. Otherwise {@link establishPlacement} activates or hides Safari
+ * and polls until two consecutive reads match, or FAILS the test as a
+ * "foreground switch failed". Every real switch is logged with its time;
  * the probes that needed none are counted for the end-of-run summary
  * (`harness/timing.ts`).
  *
- * Tests that need the same foreground are grouped in one `describe` per front
- * app, so most calls find the state already there.
+ * Tests that need the same placement are grouped in one `describe` per
+ * placement, so most calls find the state already there.
  *
  * @throws if the foreground cannot be established in time.
  */
-export function ensureForeground(app: ForegroundApp): ForegroundState {
+export function ensureForeground(placement: SafariPlacement): ForegroundState {
     const seen = foregroundState();
-    if(foregroundMatches(app, seen)) {
+    if(foregroundMatches(placement, seen)) {
         recordForegroundAlreadyRight();
         return seen;
     }
     const started = performance.now();
-    const established = activateAppFront(app);
-    recordActivation(APP_PROCESS_NAME[app], elapsedMs(started));
+    const established = establishPlacement(placement);
+    recordActivation(placement === 'front' ? 'Safari brought to the front' : 'Safari hidden', elapsedMs(started));
     return established;
 }
 
 /**
- * Establish `app` as the foreground ({@link ensureForeground}: probe, activate
- * only if needed, fail-fast), then run `fn`.
+ * Establish `placement` as the foreground ({@link ensureForeground}: probe,
+ * switch only if needed, fail-fast), then run `fn`.
  *
- * `'safari'` puts Safari in key-window position so the trusted native
- * fast-path predicate can be satisfied; `'finder'` (always present, reliable,
- * harmless to focus) takes key-window status AWAY from Safari so the same tool
- * call falls through to the synthetic DOM path. Running each affected tool
- * under BOTH is what regression-guards the dual-path result-shape identity.
+ * `'front'` puts Safari in key-window position so the trusted native
+ * fast-path predicate can be satisfied; `'hidden'` takes every on-screen
+ * window AWAY from Safari so the same tool call falls through to the
+ * synthetic DOM path. Running each affected tool under BOTH is what
+ * regression-guards the dual-path result-shape identity.
  *
  * The foreground is NOT reverted by this wrapper — the caller drives several
- * cases under the same foreground and the suite's `afterAll`
- * best-effort-restores the originally-frontmost app.
+ * cases under the same foreground and the suite's `afterAll` makes Safari
+ * visible again if the harness hid it and best-effort restores the
+ * originally-frontmost app.
  */
 export async function withForeground<T>(
-    app: ForegroundApp,
+    placement: SafariPlacement,
     fn: () => Promise<T>
 ): Promise<T> {
-    ensureForeground(app);
+    ensureForeground(placement);
     return fn();
 }
 
@@ -696,15 +711,15 @@ export function captureFrontmostApp(): string | undefined {
 }
 
 /**
- * Teardown: close the Finder windows the harness opened
- * ({@link closeOpenedFinderWindows}), then best-effort restore a
+ * Teardown: make Safari visible again if the harness hid it
+ * ({@link showSafariIfHidden}; without activating it), then best-effort restore a
  * previously-{@link captureFrontmostApp}'d process to the foreground. Swallows
  * ALL failures — restoring focus is courtesy cleanup and must never fail a
- * run. The restore is a no-op when `name` is `undefined`/empty or is one of
- * our own driven apps' transient states.
+ * run. The restore is a no-op when `name` is `undefined`/empty; the un-hide
+ * happens regardless.
  */
 export function restoreFrontmostApp(name: string | undefined): void {
-    closeOpenedFinderWindows();
+    showSafariIfHidden();
     if(name === undefined || name.length === 0) {
         return;
     }

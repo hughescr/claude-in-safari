@@ -46,10 +46,10 @@
  *   - Tests that navigate the tab, depend on how a load starts (console /
  *     network buffers, load state, refs of a new document), or open other
  *     tabs keep their own tab (`withTab`).
- *   - Tests that need a particular front app (Safari or Finder) go in a
- *     nested `describe` per front app inside the group's block (the nested
+ *   - Tests that need a particular Safari placement (in front or hidden) go in a
+ *     nested `describe` per placement inside the group's block (the nested
  *     blocks share the group's page). Bun runs each `describe` contiguously,
- *     so the front app changes about once per nested block instead of once
+ *     so the placement changes about once per nested block instead of once
  *     per test; each test still proves its foreground first
  *     (`ensureForeground` in `harness/context.ts`).
  */

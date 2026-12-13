@@ -22,10 +22,12 @@ confirms (see the safety gate below).
 When confirmed, it will:
 
 - move and click the **real** mouse, and type on the **real** keyboard;
-- bring **Safari and Finder to the foreground** repeatedly (an AppleScript
-  `activate`, which opens no window), open one Finder window when Finder has
-  none above Safari's, and at the end close that window (only the one it
-  opened) and restore your frontmost app;
+- bring **Safari to the foreground** (an AppleScript `activate`, which opens
+  no window) and **hide Safari** (System Events hides its process, so the app
+  that was behind it comes to the front) repeatedly, and at the end make
+  Safari visible again if the suite hid it and restore your frontmost app.
+  Hiding Safari needs the Automation permission for System Events that the
+  foreground probe already uses;
 - open and close **browser tabs** in your real Safari profile.
 
 **Do not touch the mouse/keyboard while it runs.** Close anything you do not
@@ -98,8 +100,9 @@ bunfig's `randomize = false` declares. See `e2e/bunfig.toml`.)
 Each test prints `▶ <name>` when it starts and `✓`/`✗ <name> (<ms>ms)` when it
 ends. Indented `↳` lines between them say what the harness did: a tab
 opened, reused or closed; a page load, with the milliseconds from `navigate`
-until the page was ready; a front-app switch, with its milliseconds. At the end
-of a run the preload prints a timing summary: the time in tests, in front-app
+until the page was ready; a foreground switch (Safari brought to the front or
+hidden), with its milliseconds. At the end
+of a run the preload prints a timing summary: the time in tests, in foreground
 switches (and how many foreground probes needed no switch), in page loads, and
 the 10 slowest tests.
 
@@ -133,23 +136,35 @@ hermetic:
   poll must not use `get_page_text`'s `text`: on a page whose text is over the
   50,000-byte inline limit the result carries no `text` (it is filed).
 - `computer` mouse results fall back from trusted-native delivery to
-  synthetic DOM events when Safari is not the key window; the tests set the
-  foreground themselves (Safari, then Finder) and prove delivery, and which
-  path delivered it, via a **page side-effect** read-back (the event logs and
-  counters the fixtures record, including `isTrusted`), never the tool return
-  value alone. Before acting, every such test proves its foreground with one
-  probe (one `osascript` that reads both the frontmost process and the owner of
-  the topmost on-screen window, what the product's mouse predicate reads); only
-  when the probe does not already show the wanted state does it switch the app,
-  and a switch counts only once both facts agree on two reads in a row;
-  otherwise the test fails as a "foreground switch failed", never as a
-  wrong-path assertion. The tests of each foreground state are registered in a
-  `describe` of their own (nested in their shared page's `describe`, where they
-  have one), so one state's tests run together and the app switches about once
-  per block, not once per test. Keyboard cases
-  click the field with Safari frontmost first (a script `focus()` sets
-  `document.activeElement` but need not give the page the OS keyboard focus), then switch, and on failure print
-  the page's focus state and key log.
+  synthetic DOM events when Safari owns no on-screen window; the tests set the
+  foreground themselves (Safari in front, then Safari hidden) and prove
+  delivery, and which path delivered it, via a **page side-effect** read-back
+  (the event logs and counters the fixtures record, including `isTrusted`),
+  never the tool return value alone. Safari in front means Safari is the
+  frontmost process and owns the topmost on-screen window. Safari hidden
+  means the suite hid it through System Events (`set visible of process
+  "Safari" to false`): Safari is then not the frontmost process and owns no
+  on-screen window, while AppleScript still counts its windows and tabs, so
+  tabs stay addressable. The app that was behind Safari takes the front, and
+  the topmost window may belong to any app other than Safari, or to none. Before
+  acting, every such test proves its foreground with one probe (one `osascript`
+  that reads both the frontmost process and the owner of the topmost on-screen
+  window, what the product's mouse predicate reads); only when the probe does
+  not already show the wanted state does it activate or hide Safari, and a
+  switch counts only once both facts agree on two reads in a row; a failed
+  probe never counts as the wanted state. Otherwise the test fails as a
+  "foreground switch failed", never as a wrong-path assertion. The suite
+  records that it hid Safari: activating Safari un-hides it, and the end of
+  each hidden block and the teardown (also on SIGINT/SIGTERM) un-hide it with
+  System Events (without activating it); the teardown then restores your
+  frontmost app. The tests of each foreground
+  state are registered in a `describe` of their own (nested in their shared
+  page's `describe`, where they have one), so one state's tests run together
+  and Safari is activated or hidden about once per block, not once per test.
+  Keyboard cases click the field with Safari frontmost first (a script
+  `focus()` sets `document.activeElement` but need not give the page the OS
+  keyboard focus), then hide Safari, and on failure print the page's focus
+  state and key log.
 - A transient `tab_activation_lost` (multi-window contention) is **retried**
   a bounded number of times; still failing after the retries fails the test.
 - Tests that use the same fixture page **share one loaded tab**: each such

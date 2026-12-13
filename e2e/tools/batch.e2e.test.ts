@@ -170,7 +170,7 @@ async function batchedNativeClick(): Promise<void> {
     await withTab(async (tabId) => {
         await waitForTitle(tabId, 'E2E Click');
         const ref = await refByElementId(tabId, 'clickme');
-        const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
+        const res = await withForeground('front', () => getClient().callTool('browser_batch', {
             actions: [{ name: 'computer', input: { action: 'left_click', ref, tabId } }],
         }));
         const batch = asBatch(expectOk(res));
@@ -189,7 +189,7 @@ async function batchedTypeAndKey(): Promise<void> {
     await withTab(async (tabId) => {
         await waitForTitle(tabId, 'E2E Mod Keys');
         expect(await readBackString(tabId, 'document.getElementById("k1").focus(), document.activeElement.id')).toBe('k1');
-        const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
+        const res = await withForeground('front', () => getClient().callTool('browser_batch', {
             actions: [
                 { name: 'computer', input: { action: 'type', text: 'abc', tabId } },
                 { name: 'computer', input: { action: 'key', text: 'Backspace', tabId } },
@@ -611,8 +611,8 @@ gatedDescribe('browser_batch + real-network', () => {
         });
     });
 
-    // The two cases that need Safari frontmost, together, so the front app
-    // changes at most once for both (`withForeground` proves it before each).
+    // The two cases that need Safari frontmost, together, so Safari is
+    // brought to the front at most once for both (`withForeground` proves it before each).
     gatedDescribe('Safari frontmost', () => {
         gatedIt('a batched left_click with Safari frontmost is native and trusted', batchedNativeClick);
         gatedIt('batched type + key edit the focused field with trusted keystrokes', batchedTypeAndKey);

@@ -43,9 +43,10 @@ let client: E2EClient | undefined;
 let signalHandlersInstalled = false;
 /**
  * The process that was frontmost when the run started. The dual-path mouse
- * tests bring Safari and Finder to the foreground during the run (see
- * `ensureForeground` in `harness/context.ts`); `afterAll` best-effort
- * restores this so the run leaves the desktop as it found it.
+ * tests bring Safari to the front and hide it during the run (see
+ * `ensureForeground` in `harness/context.ts`); `afterAll` makes Safari visible
+ * again if the harness hid it and best-effort restores this process, so the
+ * run leaves the desktop as it found it.
  */
 let originalFrontmost: string | undefined;
 
@@ -75,9 +76,10 @@ function printRunWarning(): void {
         '════════════════════════════════════════════════════════════════════',
         '  This suite will drive the REAL mouse and keyboard, and open / close',
         '  browser tabs on THIS machine. To regression-guard BOTH delivery paths',
-        '  (trusted-native vs synthetic), it will also repeatedly bring SAFARI and',
-        '  FINDER to the FOREGROUND during the run — focus will visibly switch',
-        '  between them. It best-effort restores your frontmost app at the end.',
+        '  (trusted-native vs synthetic), it will also repeatedly bring SAFARI to the',
+        '  FOREGROUND and HIDE it during the run — focus will visibly switch and',
+        '  Safari will disappear and reappear. At the end it makes Safari visible',
+        '  again if it hid it, and best-effort restores your frontmost app.',
         '',
         '  Do NOT touch the mouse or keyboard while it runs. Close anything',
         '  you do not want clicked or typed into.',
@@ -175,6 +177,8 @@ function installSignalHandlers(): void {
     }
     signalHandlersInstalled = true;
     const onSignal = (): void => {
+        // An interrupt mid-run must not leave Safari hidden (afterAll does not run).
+        restoreFrontmostApp(originalFrontmost);
         teardownSync();
         // Re-raise default behavior by exiting non-zero so the runner stops.
         process.exit(130);
@@ -206,8 +210,8 @@ beforeAll(async () => {
         return;
     }
 
-    // Remember what was frontmost before the dual-path tests start switching
-    // focus between Safari and Finder, so afterAll can put it back.
+    // Remember what was frontmost before the dual-path tests start bringing
+    // Safari to the front and hiding it, so afterAll can put it back.
     originalFrontmost = captureFrontmostApp();
 
     // 2. Spawn-reaping handlers, installed before we spawn anything.
@@ -268,8 +272,8 @@ afterAll(async () => {
         fixture.stop();
         fixture = undefined;
     }
-    // Best-effort restore the app that was frontmost before the dual-path tests
-    // foregrounded Safari/Finder. Swallows all failures.
+    // Make Safari visible again if the harness hid it, then best-effort restore
+    // the app that was frontmost before the dual-path tests. Swallows all failures.
     restoreFrontmostApp(originalFrontmost);
     originalFrontmost = undefined;
     clearContext();
