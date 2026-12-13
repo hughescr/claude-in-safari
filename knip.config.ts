@@ -16,6 +16,8 @@ const config: KnipConfig = {
         'src/extension/shims/page-world/index.ts',
         // The gif_creator encoder's Worker, bundled on its own as gif-worker.js.
         'src/extension/capture/gif-worker.ts',
+        // The gif_creator recording's capture pacer, bundled on its own as tick-worker.js.
+        'src/extension/capture/tick-worker.ts',
         '*.config.mjs',
         'tools/**/*.ts!',
         'tests/**/*.test.ts',
@@ -50,6 +52,10 @@ const config: KnipConfig = {
         'lodash-es',
         'picomatch',
         'webextension-polyfill',
+        // The TypeScript language server the editor tooling runs
+        // (`node_modules/.bin/tsrs --lsp --stdio`). Nothing in the project calls
+        // it, so knip would flag it as an unused devDependency.
+        'tsrs',
     ],
     bun: true,
 };
