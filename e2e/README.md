@@ -22,8 +22,10 @@ confirms (see the safety gate below).
 When confirmed, it will:
 
 - move and click the **real** mouse, and type on the **real** keyboard;
-- bring **Safari and Finder to the foreground** repeatedly, and restore your
-  frontmost app at the end;
+- bring **Safari and Finder to the foreground** repeatedly (an AppleScript
+  `activate`, which opens no window), open one Finder window when Finder has
+  none above Safari's, and at the end close that window (only the one it
+  opened) and restore your frontmost app;
 - open and close **browser tabs** in your real Safari profile.
 
 **Do not touch the mouse/keyboard while it runs.** Close anything you do not

@@ -319,7 +319,7 @@ export function gatedItUnless(
 // architectural rule — passive gating only). The TEST HARNESS legitimately may,
 // because it is not on the tool's hot path; it is setting up the environment a
 // real user's foreground would otherwise determine. Nothing here runs inside
-// the connector — it is pure local `open -a` and `osascript` (JXA).
+// the connector — it is pure local `osascript` (AppleScript `activate`, JXA).
 
 /** The two foreground states the dual-path tests exercise. */
 export type ForegroundApp = 'safari' | 'finder';
@@ -488,15 +488,101 @@ function foregroundSwitchError(app: ForegroundApp, seen: ForegroundState): Error
         ? 'Safari frontmost with its window on top'
         : 'Finder frontmost with a non-Safari window above Safari\'s';
     const finderNote = app === 'finder' && seen.frontmost === APP_PROCESS_NAME.finder
-        ? 'Finder is frontmost but shows no window above Safari\'s; open a Finder window and re-run. '
+        ? 'Finder is frontmost but shows no window above Safari\'s even after the harness opened one. '
         : '';
     return new Error(
         `foreground switch failed: could not establish ${need} within `
         + `${String(FOREGROUND_TIMEOUT_MS)}ms — last seen ${describeForeground(seen)}. ${finderNote}`
         + 'If a probe failed: is Automation permission granted to the terminal? '
         + '(System Settings → Privacy & Security → Automation → '
-        + 'your terminal → System Events.)'
+        + 'your terminal → System Events, and the app being activated.)'
     );
+}
+
+/** Kill timeout for one {@link activateApp} `osascript` run. */
+const ACTIVATE_TIMEOUT_MS = 4000;
+
+/**
+ * Bring the app `name` frontmost with `tell application "<name>" to activate`.
+ *
+ * This is the one way the harness activates an app. `open -a <app>` is not
+ * used: Launch Services sends the app a "reopen" event, and Safari answers it
+ * with a new blank window when it has none (the suite often leaves it with
+ * none), while an Apple Event `activate` creates no window. It is an Apple
+ * Event to that app, so the terminal running the suite needs Automation
+ * permission for it (System Settings → Privacy & Security → Automation): macOS
+ * asks once, the first time, per terminal and app. Safari and Finder are the
+ * apps the suite drives; the app restored at teardown ({@link restoreFrontmostApp})
+ * is whichever was frontmost, usually the terminal itself. An app that is not
+ * running is launched by the same call.
+ *
+ * @throws on a failed `osascript` (timeout, denied Automation, unknown app).
+ */
+function activateApp(name: string): void {
+    // A JSON string literal is a valid AppleScript string literal (\" and \\).
+    runOsascript(`tell application ${JSON.stringify(name)} to activate`, ACTIVATE_TIMEOUT_MS);
+}
+
+/**
+ * How long a freshly activated Finder gets to order in a window it already
+ * has (one on the current Space) before the harness opens one itself.
+ */
+const FINDER_WINDOW_GRACE_MS = 1000;
+
+/**
+ * AppleScript: open one Finder window and print its id. `make new Finder
+ * window` opens it on the current Space (the user's "new Finder windows show"
+ * folder), `activate` brings Finder forward with it, and the id is what
+ * {@link closeOpenedFinderWindows} closes at teardown. An Apple Event to
+ * Finder, so it needs the Automation permission for Finder that
+ * {@link activateApp} already needs.
+ */
+const OPEN_FINDER_WINDOW_SCRIPT = [
+    'tell application "Finder"',
+    'set newWindow to make new Finder window',
+    'activate',
+    'return id of newWindow',
+    'end tell',
+].join('\n');
+
+/** Ids of the Finder windows the harness opened ({@link openFinderWindow}); it closes exactly these at teardown. */
+const openedFinderWindowIds: number[] = [];
+
+/** True when Finder is frontmost but Safari's window is still the topmost one: Finder shows no window above it. */
+function finderNeedsWindow(state: ForegroundState): boolean {
+    return state.frontmost === APP_PROCESS_NAME.finder && state.topWindowOwner === APP_PROCESS_NAME.safari;
+}
+
+/**
+ * Open one Finder window ({@link OPEN_FINDER_WINDOW_SCRIPT}) and remember its
+ * id. `activate` on a Finder with no window gives it none, so the "Finder
+ * frontmost" foreground needs this one. A window the user already had open is
+ * never recorded here, so it is never closed.
+ *
+ * @throws on a failed `osascript` or an id that does not parse.
+ */
+function openFinderWindow(): void {
+    const reported = runOsascript(OPEN_FINDER_WINDOW_SCRIPT, ACTIVATE_TIMEOUT_MS);
+    if(!/^\d{1,15}$/.test(reported)) {
+        throw new Error(`opening a Finder window did not report its id (got "${reported}")`);
+    }
+    openedFinderWindowIds.push(Number(reported));
+}
+
+/**
+ * Close the Finder windows {@link openFinderWindow} opened, by id, and forget
+ * them. Best-effort: a window already closed by hand, or a failed
+ * `osascript`, is ignored; no other Finder window is touched.
+ */
+function closeOpenedFinderWindows(): void {
+    for(const id of openedFinderWindowIds.splice(0)) {
+        try {
+            // `id` is a number the harness parsed itself, so it is safe to embed.
+            runOsascript(`tell application "Finder" to close (every Finder window whose id is ${id.toString()})`, ACTIVATE_TIMEOUT_MS);
+        } catch{
+            // best-effort — never fail teardown on a close hiccup.
+        }
+    }
 }
 
 /**
@@ -506,33 +592,25 @@ function foregroundSwitchError(app: ForegroundApp, seen: ForegroundState): Error
  * not happen within {@link FOREGROUND_TIMEOUT_MS} — NEVER hang, and never let
  * a failed switch surface later as a wrong-path assertion.
  *
- * Activation uses `open -a` (a Launch-Services request, which does NOT itself
- * trigger an Apple-Events Automation prompt the way `tell <app> to activate`
- * can); frontmost detection uses `System Events` (the already-granted channel)
- * and the window order uses CoreGraphics (no permission needed), both read by
- * one `osascript` per poll ({@link foregroundState}).
+ * Activation is {@link activateApp} (no window is created); for Finder, when
+ * it is frontmost but shows no window above Safari's after
+ * {@link FINDER_WINDOW_GRACE_MS}, one Finder window is opened
+ * ({@link openFinderWindow}, closed again by {@link restoreFrontmostApp}). Frontmost
+ * detection uses `System Events` and the window order uses CoreGraphics (no
+ * permission needed), both read by one `osascript` per poll
+ * ({@link foregroundState}).
  *
  * @throws if the foreground cannot be established in time.
  */
 function activateAppFront(app: ForegroundApp): ForegroundState {
-    const want = APP_PROCESS_NAME[app];
-    // Activate via Launch Services (no extra Automation prompt).
-    const open = Bun.spawnSync({
-        cmd:     ['/usr/bin/open', '-a', want],
-        stdout:  'pipe',
-        stderr:  'pipe',
-        timeout: 4000,
-    });
-    if(!open.success) {
-        const stderr = open.stderr.toString().trim() || '(no output)';
-        const why = failureReason(open, 4000);
-        throw new Error(`could not launch/activate ${want} via 'open -a' (${why}): ${stderr}`);
-    }
+    activateApp(APP_PROCESS_NAME[app]);
 
-    const deadline = Date.now() + FOREGROUND_TIMEOUT_MS;
+    const started = Date.now();
+    const deadline = started + FOREGROUND_TIMEOUT_MS;
     // Two consecutive matching reads: a single read can catch the transition
     // (process switched, window not yet ordered in) and pass by chance.
     let consecutive = 0;
+    let finderWindowTried = false;
     while(true) {
         const seen = foregroundState();
         consecutive = foregroundMatches(app, seen) ? consecutive + 1 : 0;
@@ -541,6 +619,14 @@ function activateAppFront(app: ForegroundApp): ForegroundState {
         }
         if(Date.now() >= deadline) {
             throw foregroundSwitchError(app, seen);
+        }
+        if(!finderWindowTried && app === 'finder' && Date.now() - started >= FINDER_WINDOW_GRACE_MS && finderNeedsWindow(seen)) {
+            // Finder has had its grace to order a window in and has none above
+            // Safari's: open one (once per switch).
+            finderWindowTried = true;
+            openFinderWindow();
+            consecutive = 0;
+            continue;
         }
         // Blocking sleep is acceptable here: the foreground transition MUST
         // complete before the test issues its tool call, and the whole loop is
@@ -610,22 +696,20 @@ export function captureFrontmostApp(): string | undefined {
 }
 
 /**
- * Best-effort restore of a previously-{@link captureFrontmostApp}'d process to
- * the foreground. Swallows ALL failures — restoring focus is courtesy cleanup
- * and must never fail a run. No-op when `name` is `undefined`/empty or is one
- * of our own driven apps' transient states.
+ * Teardown: close the Finder windows the harness opened
+ * ({@link closeOpenedFinderWindows}), then best-effort restore a
+ * previously-{@link captureFrontmostApp}'d process to the foreground. Swallows
+ * ALL failures — restoring focus is courtesy cleanup and must never fail a
+ * run. The restore is a no-op when `name` is `undefined`/empty or is one of
+ * our own driven apps' transient states.
  */
 export function restoreFrontmostApp(name: string | undefined): void {
+    closeOpenedFinderWindows();
     if(name === undefined || name.length === 0) {
         return;
     }
     try {
-        Bun.spawnSync({
-            cmd:     ['/usr/bin/open', '-a', name],
-            stdout:  'ignore',
-            stderr:  'ignore',
-            timeout: 4000,
-        });
+        activateApp(name);
     } catch{
         // best-effort — never fail teardown on a restore hiccup.
     }
