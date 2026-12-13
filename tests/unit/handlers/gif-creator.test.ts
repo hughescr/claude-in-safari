@@ -4,6 +4,8 @@ import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../help
 import { fakeTimeouts, inProcessGifWorker } from '../../helpers/gif-worker-fake';
 import { withImageFakes } from '../../helpers/image-fakes';
 import { flushMicrotasks as flushToDepth } from '../../helpers/microtasks';
+import { encodePng } from '../../helpers/png';
+import { type FakeTickHost, type FakeTickHostOptions, type FakeTickWorker, fakeTickHost, fireTimeout, onlyTickWorker } from '../../helpers/tick-host-fake';
 import {
     InternalError,
     InvalidParamsError,
@@ -28,6 +30,7 @@ import {
     resetGifStateForTesting
 } from '@/extension/capture';
 import { type GifOpenOptions, type GifWorkerLike, buildWorkerGifEncoder, GIF_WORKER_REQUEST_TIMEOUT_MS } from '@/extension/capture/gif-encoder';
+import { buildTickTimers } from '@/extension/capture/tick-timer';
 
 /**
  * Let a whole capture (two tab checks, the capture, the viewport read, the
@@ -296,13 +299,15 @@ interface EncoderStubOpts {
     fullFrom?:      number
     /** The session decodes images itself (default: false, the page decodes). */
     decodesImages?: boolean
+    /** Its capture pass refuses every capture, for this reason (default: it takes them). */
+    fusedMiss?:     string
     /** Hold every frame until `release`. */
     gated?:         boolean
 }
 
 /** The number in a kept PNG's bytes (the capture's tag, `frame12` → 12). */
-async function tagOf(image: GifFrameImage): Promise<number> {
-    return Number(/\d+/.exec(await image.png.text())?.[0] ?? -1);
+function tagOf(image: GifFrameImage): Promise<number> {
+    return Promise.resolve(Number(/\d+/.exec(new TextDecoder().decode(image.png))?.[0] ?? -1));
 }
 
 /** Deterministic {@link GifEncoderApi} stub: records what it is fed and finishes with {@link fakeGifBytes}. */
@@ -334,7 +339,7 @@ function makeEncoderStub(opts: EncoderStubOpts = {}): EncoderStub {
                 // Counted per recording, like a real encoder's frames.
                 let given = 0;
                 let closed = false;
-                const take = async (record: () => void): Promise<GifFrameOutcome> => {
+                const take = async (record: () => void, image: boolean): Promise<GifFrameOutcome> => {
                     given += 1;
                     const n = given;
                     if(!open) {
@@ -352,7 +357,17 @@ function makeEncoderStub(opts: EncoderStubOpts = {}): EncoderStub {
                         record();
                     }
                     const accepted = stub.frames.length + stub.imageFrames.length;
-                    return { fits, stats: { gifBytes: 1000 * accepted, folded: 0, localPalettes: 0 } };
+                    const fused = image && opts.fusedMiss === undefined;
+                    // The encoder's running count: 7 GIF rows skipped in each fused decode it took.
+                    const unchangedRows = fused ? 7 * stub.imageFrames.length : 0;
+                    // Four frames with a colour table of their own: two in the carried palette, one in a patched one.
+                    const stats = { gifBytes: 1000 * accepted, folded: 0, localPalettes: 4, carriedPalettes: 2, patchedPalettes: 1, unchangedRows };
+                    if(!image) {
+                        return { fits, stats, decodedBy: 'page' };
+                    }
+                    return fused
+                        ? { fits, stats, decodedBy: 'fused' }
+                        : { fits, stats, decodedBy: 'image', fusedMiss: opts.fusedMiss };
                 };
                 const session: GifEncodeSession = {
                     decodesImages: opts.decodesImages === true,
@@ -361,10 +376,10 @@ function makeEncoderStub(opts: EncoderStubOpts = {}): EncoderStub {
                         stub.started.push(size);
                         return Promise.resolve();
                     },
-                    addFrame:      async (rgba, atCs) => take(() => stub.frames.push([rgba[0] ?? -1, atCs])),
+                    addFrame:      async (rgba, atCs) => take(() => stub.frames.push([rgba[0] ?? -1, atCs]), false),
                     addFrameImage: async (image, atCs) => {
                         const tag = await tagOf(image);
-                        return take(() => stub.imageFrames.push({ tag, atCs, image }));
+                        return take(() => stub.imageFrames.push({ tag, atCs, image }), true);
                     },
                     // Plays from the recording's start to the end asked for, as the real encoder's GIF does.
                     finish: (endCs) => {
@@ -403,7 +418,7 @@ interface FramesStub {
  * is the number in the tag, or `rgbaFor`'s pixels.
  */
 function makeFramesStub(rgbaFor?: (tag: string, width: number, height: number) => Uint8Array): FramesStub {
-    const tags = new WeakMap<Blob, string>();
+    const tags = new WeakMap<Uint8Array, string>();
     const stub: FramesStub = {
         kept:    [],
         decoded: [],
@@ -411,7 +426,7 @@ function makeFramesStub(rgbaFor?: (tag: string, width: number, height: number) =
             keep: (dataUrl) => {
                 const tag = /frame\d+$/.exec(dataUrl)?.[0] ?? dataUrl;
                 stub.kept.push(tag);
-                const png = new Blob([tag]);
+                const png = new TextEncoder().encode(tag);
                 tags.set(png, tag);
                 return Promise.resolve(png);
             },
@@ -589,7 +604,7 @@ describe('gif_creator', () => {
         expect(result._gifData).toBe(referenceBase64(fakeGifBytes(100)));
     });
 
-    it('logs one line in the background page when a recording is finished: its captures, decodes, shortcuts, folds, palettes, skips, the finished GIF\'s length and decode path', async () => {
+    it('logs one line in the background page when a recording is finished: its captures, decodes, shortcuts, folds, palettes, skips, the finished GIF\'s length, decode path and ticks', async () => {
         const lines: string[] = [];
         const browser = makeBrowser();
         browser.tagFor = n => (n === 2 ? 'frame1' : `frame${n.toString()}`);
@@ -601,8 +616,47 @@ describe('gif_creator', () => {
         await handler({ action: 'stop_recording', tabId: 1 });
         await flushMicrotasks();
         expect(lines).toEqual([
-            'gif_creator: the recording of tab 1 is finished: 3 captures, 2 decoded, 1 byte-identical to the one before (not decoded), '
-            + '0 identical after decoding (folded by the encoder), 0 local palettes, 0 skipped (queue full), GIF 20480 bytes; the stub decodes',
+            'gif_creator: the recording of tab 1 is finished: 3 captures, 2 decoded (0 fused decodes in the WebAssembly capture pass, '
+            + '0 GIF rows skipped as unchanged since the capture before in the frames the encoder took, '
+            + '2 fallback decodes with the browser\'s decoder), 1 byte-identical to the one before (not decoded), '
+            + '0 identical after decoding (folded by the encoder), '
+            + '4 local palettes (2 carried from an earlier frame, 1 patched with the colours they lacked, 1 newly made for their frame), '
+            + '0 skipped (queue full), GIF 20480 bytes; the stub decodes; '
+            // The fake timer does not say where its ticks came from.
+            + 'ticks from a timer that does not say its source: 1 fired, 1 started a capture, 0 passed over',
+        ]);
+    });
+
+    /** The one line logged for a recording, through an encoder stub made with `opts`, of one capture timer tick. */
+    async function loggedLine(opts: EncoderStubOpts): Promise<string[]> {
+        const lines: string[] = [];
+        const timer = makeTimer();
+        const handler = gifHandler({ browser: makeBrowser(), timerApi: timer, encoder: makeEncoderStub(opts).api, log: line => lines.push(line) });
+        await handler({ action: 'start_recording', tabId: 1 });
+        timer.fireOnce();
+        await flushMicrotasks();
+        await handler({ action: 'stop_recording', tabId: 1 });
+        await flushMicrotasks();
+        return lines;
+    }
+
+    it('logs the captures the worker decoded in the capture pass as fused decodes, and the GIF rows it skipped as unchanged', async () => {
+        expect(await loggedLine({ decodesImages: true })).toEqual([
+            expect.stringContaining(
+                '3 decoded (3 fused decodes in the WebAssembly capture pass, '
+                + '21 GIF rows skipped as unchanged since the capture before in the frames the encoder took, '
+                + '0 fallback decodes with the browser\'s decoder),'
+            ),
+        ]);
+    });
+
+    it('logs how many captures the capture pass refused, and why it refused the first', async () => {
+        expect(await loggedLine({ decodesImages: true, fusedMiss: 'the PNG is damaged or cut short' })).toEqual([
+            expect.stringContaining(
+                '3 decoded (0 fused decodes in the WebAssembly capture pass, '
+                + '0 GIF rows skipped as unchanged since the capture before in the frames the encoder took, '
+                + '3 fallback decodes with the browser\'s decoder; the capture pass refused 3, the first because the PNG is damaged or cut short),'
+            ),
         ]);
     });
 
@@ -774,12 +828,11 @@ describe('gif_creator', () => {
             expect(kept.fits[0]).toEqual({ width: 2000, height: 1200 });
         });
 
-        it('turns each capture into bytes with one fetch of its data URL, and the background page decodes nothing when the worker can', async () => {
+        it('turns each capture into bytes by decoding its base64 text (no fetch), and the background page decodes nothing when the worker can', async () => {
             await withImageFakes({ bitmap: { width: 2000, height: 1600 } }, async (calls) => {
                 const timer = makeTimer();
-                const handler = gifHandler({
-                    browser: makeBrowser(), timerApi: timer, encoder: makeEncoderStub({ decodesImages: true }).api, frames: undefined,
-                });
+                const encoder = makeEncoderStub({ decodesImages: true });
+                const handler = gifHandler({ browser: makeBrowser(), timerApi: timer, encoder: encoder.api, frames: undefined });
                 await handler({ action: 'start_recording', tabId: 1 });
                 for(let i = 0; i < 3; i++) {
                     timer.fireOnce();
@@ -787,7 +840,10 @@ describe('gif_creator', () => {
                 }
                 const stopped = await handler({ action: 'stop_recording', tabId: 1 });
                 expect(stopped.frameCount).toBe(5);
-                expect(calls.fetches).toHaveLength(5);
+                // Each capture's PNG bytes, decoded from its data URL: they start with the PNG signature the recorder read.
+                expect(encoder.imageFrames).toHaveLength(5);
+                expect(encoder.imageFrames.every(f => f.image.png[0] === 0x89 && f.image.png[1] === 0x50)).toBe(true);
+                expect(calls.fetches).toEqual([]);
                 expect(calls.bitmaps).toEqual([]);
                 expect(calls.canvases).toEqual([]);
                 expect(calls.draws).toEqual([]);
@@ -1026,6 +1082,42 @@ describe('gif_creator', () => {
                 expect(decodes).toHaveLength(4);
                 expect(decodes.every(d => JSON.stringify(d.options) === JSON.stringify({ resizeWidth: 160, resizeHeight: 100, resizeQuality: 'high' }))).toBe(true);
                 expect(calls.closed).toBe(calls.made);
+            });
+        }, GIF_WASM_BUILD_TIMEOUT_MS);
+
+        it('logs the capture pass\'s refusal of a capture whose fallback decode then failed the recording', async () => {
+            const wasm = await gifEncoderWasm();
+            await withImageFakes({ bitmap: { width: 320, height: 200 }, decodeFails: true }, async () => {
+                const host = {
+                    getResourceUrl: (path: string) => path,
+                    createWorker:   () => inProcessGifWorker(() => wasm),
+                    startTimeout:   fakeTimeouts().startTimeout,
+                };
+                const png = encodePng(pageFrame(320, 200, 1), 320, 200);
+                // The first capture is whole (the capture pass takes it); the second is cut short.
+                const frames: GifFramesApi = {
+                    keep:   async dataUrl => new Uint8Array(dataUrl.endsWith('frame1') ? png : png.subarray(0, -20)),
+                    decode: async () => {
+                        throw new Error('the page does not decode here');
+                    },
+                };
+                const browser = makeBrowser({ captureSize: { width: 320, height: 200 } });
+                browser.viewport = { width: 160, height: 100 };
+                const lines: string[] = [];
+                const timer = makeTimer();
+                const handler = gifHandler({ browser, timerApi: timer, encoder: buildWorkerGifEncoder(host), frames, log: line => lines.push(line) });
+                await handler({ action: 'start_recording', tabId: 1 });
+                timer.fireOnce();
+                await flushMicrotasks();
+                await expect(handler({ action: 'stop_recording', tabId: 1 })).rejects.toThrow('the image could not be decoded');
+                expect(lines).toEqual([
+                    expect.stringContaining(
+                        'failed (gif_creator: the GIF encoder failed while trying to decode and add a frame: gif_creator: could not decode a capture: '
+                        + 'the image could not be decoded): 2 captures, 1 decoded (1 fused decodes in the WebAssembly capture pass, '
+                        + '0 GIF rows skipped as unchanged since the capture before in the frames the encoder took, '
+                        + '0 fallback decodes with the browser\'s decoder; the capture pass refused 1, the first because the PNG is damaged or cut short),'
+                    ),
+                ]);
             });
         }, GIF_WASM_BUILD_TIMEOUT_MS);
     });
@@ -1763,9 +1855,10 @@ describe('gif_creator', () => {
         expect(timer.callbacks).toHaveLength(1);
         expect(timer.cleared.size).toBe(0);
 
-        dropTabFromGifState(1, timer);
+        // Through the timer API that started the timer, the only one that can clear it.
+        dropTabFromGifState(1);
 
-        expect(timer.cleared.size).toBe(1);
+        expect([...timer.cleared]).toEqual([1]);
         expect(enc.closed).toBe(1);
         // The entry is gone: stop and export find no recording.
         expect(await handler({ action: 'stop_recording', tabId: 1 })).toMatchObject({ notStarted: true });
@@ -1774,9 +1867,81 @@ describe('gif_creator', () => {
 
     it('dropTabFromGifState is a no-op against an unknown tab', () => {
         const timer = makeTimer();
+        gifHandler({ browser: makeBrowser(), timerApi: timer });
         // Should not throw.
-        dropTabFromGifState(99_999, timer);
+        dropTabFromGifState(99_999);
         expect(timer.cleared.size).toBe(0);
+    });
+
+    describe('clears a recording\'s timer through the timer API that started it, whoever ends the recording', () => {
+        it('resetGifStateForTesting, which knows no timer API of its own', async () => {
+            const timer = makeTimer();
+            const handler = gifHandler({ browser: makeBrowser(), timerApi: timer });
+            await handler({ action: 'start_recording', tabId: 1 });
+            expect(timer.callbacks).toHaveLength(1);
+            resetGifStateForTesting();
+            expect([...timer.cleared]).toEqual([1]);
+            expect(await handler({ action: 'stop_recording', tabId: 1 })).toMatchObject({ notStarted: true });
+        });
+
+        it('a clear or a stop_recording that comes through another handler, with another timer API', async () => {
+            for(const action of ['clear', 'stop_recording'] as const) {
+                resetGifStateForTesting();
+                const own = makeTimer();
+                const other = makeTimer();
+                const recorder = gifHandler({ browser: makeBrowser(), timerApi: own });
+                const ender = gifHandler({ browser: makeBrowser(), timerApi: other });
+                await recorder({ action: 'start_recording', tabId: 1 });
+                await ender({ action, tabId: 1 });
+                expect([...own.cleared]).toEqual([1]);
+                expect(other.cleared.size).toBe(0);
+            }
+        });
+    });
+
+    describe('nothing diagnostic changes how a recording ends', () => {
+        it('a tick source that throws: the stop reports the recording, its timer is cleared, its encoder released, a later export hands over the GIF, and the line says no source', async () => {
+            const timer = makeTimer();
+            const api: GifTimerApi = {
+                ...timer,
+                tickSource: () => {
+                    throw new Error('the tick source failed');
+                },
+            };
+            const enc = makeEncoderStub();
+            const lines: string[] = [];
+            const handler = gifHandler({ browser: makeBrowser(), timerApi: api, encoder: enc.api, log: line => lines.push(line) });
+            await handler({ action: 'start_recording', tabId: 1 });
+            const stopped = await handler({ action: 'stop_recording', tabId: 1 });
+            expect(stopped).toMatchObject({ action: 'stop_recording', frameCount: 2 });
+            expect([...timer.cleared]).toEqual([1]);
+            expect(enc.closed).toBe(1);
+            expect(await handler({ action: 'export', tabId: 1 })).toMatchObject({ action: 'export', frameCount: 2 });
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toEndWith('; ticks from a timer that does not say its source: 0 fired, 0 started a capture, 0 passed over');
+        });
+
+        it('a log sink that throws: the stop reports the recording, its timer is cleared, its encoder released, and a later export hands over the GIF', async () => {
+            const timer = makeTimer();
+            const enc = makeEncoderStub();
+            let logged = 0;
+            const handler = gifHandler({
+                browser:  makeBrowser(),
+                timerApi: timer,
+                encoder:  enc.api,
+                log:      () => {
+                    logged += 1;
+                    throw new Error('the log sink failed');
+                },
+            });
+            await handler({ action: 'start_recording', tabId: 1 });
+            const stopped = await handler({ action: 'stop_recording', tabId: 1 });
+            expect(stopped).toMatchObject({ action: 'stop_recording', frameCount: 2 });
+            expect(logged).toBe(1);
+            expect([...timer.cleared]).toEqual([1]);
+            expect(enc.closed).toBe(1);
+            expect(await handler({ action: 'export', tabId: 1 })).toMatchObject({ action: 'export', frameCount: 2 });
+        });
     });
 
     it('start_recording rejects with InvalidStateError when MAX_GIF_TABS is reached and every slot is recording', async () => {
@@ -2053,6 +2218,76 @@ describe('gif_creator', () => {
             expect(restarted.frameCount).toBe(1);
         });
 
+        it('counts in its log line a tick that fires while a capture is in flight as passed over', async () => {
+            const lines: string[] = [];
+            const browser = makeBrowser();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, log: line => lines.push(line) });
+            // The recording starts at 1000 on the injected clock; its first capture is taken at once.
+            await handler({ action: 'start_recording', tabId: 1 });
+            await flushMicrotasks();
+            const release = holdCapture(browser, 2);
+            setClock(timer, 1200);
+            timer.fireOnce();
+            await flushMicrotasks();
+            // Two ticks while the second capture is in flight: neither starts one.
+            setClock(timer, 1400);
+            timer.fireOnce();
+            await flushMicrotasks();
+            setClock(timer, 1600);
+            timer.fireOnce();
+            await flushMicrotasks();
+            expect(browser.captureCalls).toHaveLength(2);
+            setClock(timer, 1650);
+            release();
+            await flushMicrotasks();
+            setClock(timer, 1700);
+            timer.fireOnce();
+            await flushMicrotasks();
+            setClock(timer, 1800);
+            await handler({ action: 'stop_recording', tabId: 1 });
+            await flushMicrotasks();
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toEndWith('; ticks from a timer that does not say its source: 4 fired, 2 started a capture, 2 passed over');
+        });
+
+        it('counts in its log line a tick passed over because the browser\'s capture call is unanswered although no capture is in flight', async () => {
+            const lines: string[] = [];
+            const browser = makeBrowser();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, log: line => lines.push(line) });
+            await handler({ action: 'start_recording', tabId: 1 });
+            await flushMicrotasks();
+            holdCapture(browser, 2);
+            setClock(timer, 1200);
+            timer.fireOnce();
+            await flushMicrotasks();
+            // The capture's wait runs out: the attempt is over, the browser's call is not.
+            setClock(timer, 1300);
+            timer.expireTimeouts();
+            await flushMicrotasks();
+            setClock(timer, 1400);
+            timer.fireOnce();
+            await flushMicrotasks();
+            setClock(timer, 1500);
+            await handler({ action: 'stop_recording', tabId: 1 });
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toEndWith('; ticks from a timer that does not say its source: 2 fired, 1 started a capture, 1 passed over');
+        });
+
+        it('counts in its log line a tick that stops the recording at a cap as passed over', async () => {
+            const lines: string[] = [];
+            const timer = makeTimer();
+            const handler = gifHandler({ browser: makeBrowser(), timerApi: timer, log: line => lines.push(line) });
+            await handler({ action: 'start_recording', tabId: 1 });
+            await flushMicrotasks();
+            setClock(timer, 1000 + MAX_RECORDING_MS);
+            timer.fireOnce();
+            await flushMicrotasks();
+            expect(lines).toHaveLength(1);
+            expect(lines[0]).toEndWith('; ticks from a timer that does not say its source: 1 fired, 0 started a capture, 1 passed over');
+        });
+
         it('a first capture that never answers does not hold start_recording past the deadline, and holds back every tick until the browser answers it', async () => {
             const browser = makeBrowser();
             const enc = makeEncoderStub();
@@ -2173,8 +2408,8 @@ describe('gif_creator', () => {
             ['clear', async (handler: ReturnType<typeof gifHandler>) => {
                 await handler({ action: 'clear', tabId: 1 });
             }],
-            ['the tab closing', async (_handler: ReturnType<typeof gifHandler>, timer: FakeTimer) => {
-                dropTabFromGifState(1, timer);
+            ['the tab closing', async () => {
+                dropTabFromGifState(1);
             }],
         ] as const) {
             it(`${how} cancels a start waiting for the stop of the recording it drops: nothing starts`, async () => {
@@ -2187,7 +2422,7 @@ describe('gif_creator', () => {
                 const stopping = handler({ action: 'stop_recording', tabId: 1 });
                 await flushMicrotasks();
                 const restarting = handler({ action: 'start_recording', tabId: 1 }).catch((error: unknown) => error);
-                await drop(handler, timer);
+                await drop(handler);
                 releaseFinal();
                 const err = await restarting;
                 expect(err).toBeInstanceOf(InvalidStateError);
@@ -2482,6 +2717,202 @@ describe('gif_creator', () => {
             expect(stopped.durationMs).toBe(400);
             expect(enc.frames.map(([, atCs]) => atCs)).toEqual([0, 40, 40, 40]);
             expect(enc.finishes).toEqual([40]);
+        });
+    });
+
+    describe('with the capture tick worker as the recording\'s timer', () => {
+        interface Paced {
+            handler: ReturnType<typeof buildGifCreatorHandler>
+            host:    FakeTickHost
+            api:     GifTimerApi
+            browser: FakeBrowser
+            timer:   FakeTimer
+            enc:     EncoderStub
+            lines:   string[]
+        }
+
+        /** The handler whose capture interval is paced by the tick timer over a fake host, its waits and clock by the fake timer. */
+        function paced(hostOptions: FakeTickHostOptions = {}, encoder: EncoderStubOpts = {}): Paced {
+            const host = fakeTickHost(hostOptions);
+            const timer = makeTimer();
+            const api: GifTimerApi = { ...buildTickTimers(host), startTimeout: timer.startTimeout, now: timer.now };
+            const browser = makeBrowser();
+            const enc = makeEncoderStub(encoder);
+            const lines: string[] = [];
+            const handler = gifHandler({ browser, timerApi: api, encoder: enc.api, log: line => lines.push(line) });
+            return { handler, host, api, browser, timer, enc, lines };
+        }
+
+        it('starts one worker at the capture interval, and each of its ticks captures a frame, the way a page timer\'s tick does', async () => {
+            const p = paced();
+            await p.handler({ action: 'start_recording', tabId: 1 });
+            const worker = onlyTickWorker(p.host);
+            expect(p.host.urls).toEqual(['tick-worker.js']);
+            expect(worker.posted).toEqual([{ start: 200 }]);
+            expect(p.browser.captureCalls).toHaveLength(1);
+            worker.emit('message', { tick: 1 });
+            await flushMicrotasks();
+            expect(p.browser.captureCalls).toHaveLength(2);
+            expect(p.host.pageTimers).toEqual([]);
+        });
+
+        it('passes a tick over while a capture of the recording is outstanding in the browser', async () => {
+            const p = paced();
+            await p.handler({ action: 'start_recording', tabId: 1 });
+            const worker = onlyTickWorker(p.host);
+            p.browser.captureMode = 'hang';
+            worker.emit('message', { tick: 1 });
+            await flushMicrotasks();
+            worker.emit('message', { tick: 2 });
+            worker.emit('message', { tick: 3 });
+            await flushMicrotasks();
+            // The first frame, and the one tick's capture that never answered: no more.
+            expect(p.browser.captureCalls).toHaveLength(2);
+        });
+
+        interface Ctx extends Paced {
+            worker: FakeTickWorker
+        }
+
+        /** The deadline number of the last tick each worker sent: the page takes only a later one. */
+        const lastTicks = new WeakMap<FakeTickWorker, number>();
+
+        /** A tick, and the capture it starts and the encoder's answer. */
+        async function tickOnce(c: Ctx): Promise<void> {
+            const tick = (lastTicks.get(c.worker) ?? 0) + 1;
+            lastTicks.set(c.worker, tick);
+            c.worker.emit('message', { tick });
+            await flushMicrotasks();
+        }
+
+        async function stopIt(c: Ctx): Promise<void> {
+            await c.handler({ action: 'stop_recording', tabId: 1 });
+        }
+
+        async function clearIt(c: Ctx): Promise<void> {
+            await c.handler({ action: 'clear', tabId: 1 });
+        }
+
+        function dropIt(): Promise<void> {
+            dropTabFromGifState(1);
+            return Promise.resolve();
+        }
+
+        /** The clock passes the duration cap, then a tick comes. */
+        async function passDurationCap(c: Ctx): Promise<void> {
+            c.timer.nowValue += MAX_RECORDING_MS;
+            await tickOnce(c);
+        }
+
+        async function encoderDiesIdle(c: Ctx): Promise<void> {
+            c.enc.dieIdle();
+            await flushMicrotasks();
+        }
+
+        const endings: readonly { name: string, encoder?: EncoderStubOpts, end: (c: Ctx) => Promise<void> }[] = [
+            { name: 'stop_recording', end: stopIt },
+            { name: 'clear', end: clearIt },
+            { name: 'the tab\'s removal (dropTabFromGifState)', end: dropIt },
+            { name: 'a tick that finds the duration cap reached', end: passDurationCap },
+            { name: 'a frame the GIF size cap refuses', encoder: { fullFrom: 2 }, end: tickOnce },
+            { name: 'a frame the encoder fails on', encoder: { failFrame: 2 }, end: tickOnce },
+            { name: 'an encoder that fails while it waits for the next frame', end: encoderDiesIdle },
+        ];
+
+        for(const ending of endings) {
+            it(`terminates the worker when the recording ends by ${ending.name}, and a tick that comes after captures nothing`, async () => {
+                const p = paced({}, ending.encoder);
+                await p.handler({ action: 'start_recording', tabId: 1 });
+                const worker = onlyTickWorker(p.host);
+                expect(worker.terminated).toBe(false);
+                await ending.end({ ...p, worker });
+                expect(worker.terminated).toBe(true);
+                const captured = p.browser.captureCalls.length;
+                worker.emit('message', { tick: 9 });
+                await flushMicrotasks();
+                expect(p.browser.captureCalls).toHaveLength(captured);
+            });
+        }
+
+        it('starts no worker for a start that fails before its timer would start, and gives each recording a worker of its own', async () => {
+            const p = paced();
+            const open = p.enc.api.open.bind(p.enc.api);
+            p.enc.api.open = () => Promise.reject(new NotSupportedError('gif_creator: the GIF encoder is not available in this extension (Worker is unavailable).'));
+            await expect(p.handler({ action: 'start_recording', tabId: 1 })).rejects.toBeInstanceOf(NotSupportedError);
+            expect(p.host.workers).toEqual([]);
+            p.enc.api.open = open;
+            await p.handler({ action: 'start_recording', tabId: 1 });
+            await p.handler({ action: 'stop_recording', tabId: 1 });
+            await p.handler({ action: 'start_recording', tabId: 1 });
+            expect(p.host.workers.map(w => w.terminated)).toEqual([true, false]);
+            await p.handler({ action: 'clear', tabId: 1 });
+            expect(p.host.workers.map(w => w.terminated)).toEqual([true, true]);
+        });
+
+        it('names the tick worker as the source of the ticks in its log line', async () => {
+            const p = paced();
+            await p.handler({ action: 'start_recording', tabId: 1 });
+            await tickOnce({ ...p, worker: onlyTickWorker(p.host) });
+            await p.handler({ action: 'stop_recording', tabId: 1 });
+            await flushMicrotasks();
+            expect(p.lines).toHaveLength(1);
+            expect(p.lines[0]).toEndWith('; ticks from the tick worker: 1 fired, 1 started a capture, 0 passed over');
+        });
+
+        describe('falls back to the page\'s own timer', () => {
+            it('when the worker cannot be started: the same captures, and the log line says why', async () => {
+                const p = paced({ noUrl: true });
+                await p.handler({ action: 'start_recording', tabId: 1 });
+                expect(p.host.workers).toEqual([]);
+                expect(p.host.pageTimers.map(t => t.ms)).toEqual([200]);
+                p.host.pageTimers[0]?.cb();
+                await flushMicrotasks();
+                expect(p.browser.captureCalls).toHaveLength(2);
+                await p.handler({ action: 'stop_recording', tabId: 1 });
+                await flushMicrotasks();
+                expect(p.host.pageTimers[0]?.cleared).toBe(true);
+                expect(p.lines[0]).toEndWith('; ticks from the page\'s own timer (fallback: unavailable): 1 fired, 1 started a capture, 0 passed over');
+            });
+
+            it('when the worker fails during the recording: the recording goes on, and the log line counts the ticks of both', async () => {
+                const p = paced();
+                await p.handler({ action: 'start_recording', tabId: 1 });
+                const worker = onlyTickWorker(p.host);
+                await tickOnce({ ...p, worker });
+                worker.emit('error');
+                expect(worker.terminated).toBe(true);
+                expect(p.host.pageTimers.map(t => t.ms)).toEqual([200]);
+                p.host.pageTimers[0]?.cb();
+                await flushMicrotasks();
+                expect(p.browser.captureCalls).toHaveLength(3);
+                const stopped = await p.handler({ action: 'stop_recording', tabId: 1 });
+                await flushMicrotasks();
+                expect(stopped).toMatchObject({ action: 'stop_recording', frameCount: 4 });
+                expect(p.host.pageTimers[0]?.cleared).toBe(true);
+                expect(p.lines[0]).toEndWith('; ticks from the page\'s own timer (fallback: worker-error): 2 fired, 2 started a capture, 0 passed over');
+            });
+
+            it('when the worker starts and never ticks: the watchdog, after its grace period, hands the recording to the page\'s timer, which captures frames, and the log line says the worker went silent', async () => {
+                const p = paced();
+                await p.handler({ action: 'start_recording', tabId: 1 });
+                const worker = onlyTickWorker(p.host);
+                expect(p.browser.captureCalls).toHaveLength(1);
+                fireTimeout(p.host);
+                expect(worker.terminated).toBe(false);
+                fireTimeout(p.host);
+                expect(worker.terminated).toBe(true);
+                expect(p.host.pageTimers.map(t => t.ms)).toEqual([200]);
+                p.host.pageTimers[0]?.cb();
+                await flushMicrotasks();
+                p.host.pageTimers[0]?.cb();
+                await flushMicrotasks();
+                expect(p.browser.captureCalls).toHaveLength(3);
+                const stopped = await p.handler({ action: 'stop_recording', tabId: 1 });
+                await flushMicrotasks();
+                expect(stopped).toMatchObject({ action: 'stop_recording', frameCount: 4 });
+                expect(p.host.pageTimers[0]?.cleared).toBe(true);
+                expect(p.lines[0]).toEndWith('; ticks from the page\'s own timer (fallback: worker-silent): 2 fired, 2 started a capture, 0 passed over');
+            });
         });
     });
 });

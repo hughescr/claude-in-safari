@@ -620,7 +620,8 @@ number) still succeeds, with the GIF as recorded and a `note`:
 ```
 
 **How the GIF is made** (`src/extension/capture/gif-creator.ts`,
-`gif-stream.ts`, `gif-frames.ts`, `gif-encoder.ts`, `gif-worker.ts`; the
+`gif-stream.ts`, `gif-frames.ts`, `gif-encoder.ts`, `gif-worker.ts`,
+`tick-worker.ts`, `tick-timer.ts`; the
 encoder is the Rust crate `wasm/gif-encoder/`):
 
 - **The GIF is encoded while recording.** `start_recording` starts the
@@ -751,23 +752,85 @@ encoder is the Rust crate `wasm/gif-encoder/`):
   GIF's size or stretches a frame. A change of the page's zoom that leaves the
   capture's pixel size as it was is not noticed; its frames keep the first
   frame's scale.
-- **Each capture is decoded at most once, in the GIF worker.** The page sends
-  the worker the capture's PNG `Blob` with its drawn size; the worker decodes
-  and scales it in one native call (`createImageBitmap` with `resizeWidth`,
-  `resizeHeight` and `resizeQuality: "high"`; none when the frame is drawn at
-  its own size), draws it centred on a black `OffscreenCanvas` of the GIF's
-  size, reads the pixels back once with `getImageData` and gives them to the
-  encoder in the same thread; every bitmap is closed. Which API does the work
-  is decided at run time: the worker's answer to `open` says whether it has
+- **Each capture is decoded in the GIF worker.** The page turns
+  the capture's base64 text into its PNG bytes (`Uint8Array.fromBase64`; an
+  engine without it, and text it refuses such as percent-escaped padding,
+  `fetch`es the data URL) and transfers their buffer to the
+  worker with the capture's drawn size. A capture that fills the GIF at
+  exactly 1, 2 or 3 times its size on both sides (a 2× display's capture of
+  the viewport is 2) goes through the encoder's **capture pass**, one pass in
+  WebAssembly, which reads the PNG itself (no PNG library; `fdeflate` inflates
+  the image data): the image data are inflated into a small window and each
+  row unfiltered from where it was inflated, a row at a time (chunk CRCs and
+  the Adler-32 are not verified), each GIF pixel is the mean of its `k × k`
+  block per channel, rounded half up (a pixel that is not fully opaque is
+  first put over black, `(c × a + 127) / 255`), and each finished row is
+  compared with the frame before, so the changed rectangle is known when the
+  last row is. The pass keeps the last capture's rows as stored (filter type
+  byte first, the inflater's output) for the next: a row stored byte for byte
+  as before, whose filter type does not read the row above or whose row above
+  was proven the same way (from the first row down), has the pixels it had,
+  and a GIF row whose input rows all do is the frame before's, so it is not
+  averaged or compared again (its input rows are still unfiltered when a
+  later row that is decoded reads them); any other row is decoded as above
+  (from the kept rows, the rows above it first when it needs them, no row
+  twice). Nothing is
+  compared for the first capture, after a capture refused once its header
+  was taken (a damaged row, too few rows), after a
+  frame the encoder refused or that was decoded elsewhere, or when the
+  capture's size or pixel format changed. Before decoding, the
+  pass walks the PNG's chunk headers (no chunk's data is read but the
+  `IHDR`'s) and decides by which chunks are present: it takes 8-bit RGB or
+  RGBA that is not interlaced, animated (`acTL`, `fcTL`, `fdAT`),
+  colour-managed (`iCCP`, `cICP`, or `gAMA` or `cHRM` without `sRGB`) or keyed
+  transparent (`tRNS`) and has no unknown critical chunk; ancillary chunks
+  such as the `eXIf` Safari's captures carry are judged by their type alone,
+  never read. It refuses any other PNG, a damaged one (an invalid `IHDR`, a
+  `PLTE` that is not the only one, comes after the image data or is not 1 to
+  256 entries of 3 bytes, a damaged deflate stream or filter type, too few
+  rows), and an incomplete one (a chunk running past the end, `IDAT` chunks
+  apart, no zero-length `IEND` last or bytes after it: every cut-short
+  capture), and a PNG of more than 100,000,000 bytes (the capture queue's
+  bound), without changing the GIF. No output is produced beyond the last row
+  and the stream need not finish (surplus rows or zlib output are not
+  inflated, bytes after the zlib stream are not checked); a malformed block that
+  the inflater examines while filling the last row's output, which depends on
+  where the `IDAT` boundaries fall, can still refuse the capture. A
+  refused capture is decoded as every other capture is: in one native call (`createImageBitmap`
+  with `resizeWidth`, `resizeHeight` and `resizeQuality: "high"`; none when
+  the frame is drawn at its own size), drawn centred on a black
+  `OffscreenCanvas` of the GIF's size, read back once with `getImageData` and
+  given to the encoder in the same thread; every bitmap is closed. The two
+  decoders scale differently (a box filter against the browser's
+  high-quality resampler), so their pixels differ at sharp edges. A capture
+  the pass refuses part-way (a bad filter type in a late row) has had its
+  first rows decoded by the pass before the browser decodes it. A capture
+  whose bytes are damaged but still inflate gives wrong pixels in its frame
+  rather than an error, and a wrong checksum is not noticed (nothing is
+  verified); it comes from the browser in the same process a moment before. Which API does the rest of the work is
+  decided at run time: the worker's answer to `open` says whether it has
   `createImageBitmap` and `OffscreenCanvas` (else the page decodes each
   capture on a canvas, scaling by repeated halving then a final draw, and
-  transfers the pixel buffer) and whether `createImageBitmap` honours the
-  resize options (else the worker scales its decoded bitmap with the same
-  halving draws). No result says which; when a recording is finished, the
-  background page's console logs one line (`console.info`) with its captures,
-  how many were decoded, byte-identical (not decoded), identical after
-  decoding (folded by the encoder) and skipped, the local palettes written,
-  the GIF's bytes and the decode path.
+  transfers the pixel buffer; the capture pass is not used) and whether
+  `createImageBitmap` honours the resize options (else the worker scales its
+  decoded bitmap with the same halving draws). No result says which; when a
+  recording is finished, the background page's console logs one line
+  (`console.info`) with its captures, how many were decoded (fused decodes
+  in the capture pass, the GIF rows the pass skipped as unchanged since the
+  capture before in the frames the encoder took (a capture it refused for the
+  size limit is a fused decode, with no rows counted), fallback decodes with
+  the browser's decoder, and
+  how many captures the pass refused, with the first reason), byte-identical
+  (not decoded), identical after decoding (folded by the encoder) and
+  skipped, the local palettes written (how many in the carried palette, in a
+  patched one, in one newly made for their frame), the GIF's bytes and the decode path,
+  then where the capture ticks came from (`ticks from the tick worker`, or
+  `ticks from the page's own timer (fallback: <category>)`, the category one of
+  `unavailable`, `worker-start-failed`, `worker-error`,
+  `worker-messageerror`, `worker-silent`) and how many ticks fired, started a
+  capture and were passed over. The line is a diagnostic: a failure to write it
+  or to read the tick source changes nothing of the recording. No tool result
+  carries any of it.
 - **Delays are the recorded times.** Times come from a clock that never goes
   backwards (`performance.now()`, and no reading earlier than the one before),
   in ms since the recording started, and are clamped to 20 minutes (the
@@ -787,23 +850,81 @@ encoder is the Rust crate `wasm/gif-encoder/`):
   the rest of it, and the last of them is never shorter than 0.02 s (65,536 is
   written as 65,534 + 2: browsers show a shorter delay as 0.1 s). The GIF
   loops forever.
-- **Palettes, only what changed.** The global 255-colour palette is learned
-  with NeuQuant from the first frame (the encoder cannot see later ones). Each
-  later frame is written as the rectangle of pixels that changed, with the
-  unchanged ones inside it transparent; a frame identical to the one before
-  adds its time to that frame instead of being written. While a changed frame
-  is matched to the global palette, the fit is measured (the mean squared
-  error per colour channel over the pixels it writes); when it is worse than
-  36 (an RMS error of 6 levels, `LOCAL_PALETTE_MSE`), a palette is made from
-  those pixels and the frame carries it as its own local colour table, with
-  the same transparent index, if it fits them better: when they hold at most
-  255 distinct colours, exactly those colours; else one learned by NeuQuant
+- **Palettes, only what changes the picture.** The global 255-colour palette
+  is learned with NeuQuant from the first frame (the encoder cannot see later
+  ones). Each later frame is written as the rectangle of pixels that changed,
+  with the unchanged ones inside it transparent; a frame identical to the one
+  before adds its time to that frame instead of being written. Each pixel
+  written is matched to the palette colour of least squared RGB error (the
+  lowest index among equals). A changed frame may be written in six
+  palettes, tried in this order: the global one; the carried one, the last
+  local palette a frame was written in; the exact one, when the changed
+  pixels hold at most 255 distinct colours: exactly those colours; the
+  patched one, the global or the carried palette with the colours it lacks
+  put in (below); the learned one, when they hold more: learned by NeuQuant
   from at most 65,536 × `quality` of them, one from each run of consecutive
-  changed pixels at an offset that varies from run to run (so a periodic
-  pattern cannot hide a colour from the sample). So a colour that appears only
-  later (a dialog, a new page, a scroll into a photo) is drawn in colours of
-  its own; a later frame of more than 255 colours is approximated, like the
-  first.
+  changed pixels, at offsets spread evenly from run to run; and the learned
+  one patched the same way. A palette is good enough when its mean squared
+  error per colour channel over every changed pixel (its true error) is at
+  most 36 (an RMS error of 6 levels, `LOCAL_PALETTE_MSE`), and it leaves at
+  most 16 changed pixels (`FAR_PIXELS`) far from the colour they are written
+  as: a squared RGB error above 12,288 (3 × 64², a distance of about 111,
+  `FAR_ERROR`), plainly another colour, not a shade off; a mean alone would
+  let a few dozen pixels of a new colour in a large change be drawn in a
+  wrong one. Measured on what the encoder wrote before the far test, the most
+  such pixels in a frame the mean rule accepted were 7 on a wiki page, 1 on a
+  scrolled photo and none on video and text, so photo and video frames keep
+  the palettes they had. A patch starts from whichever of the global and the
+  carried palette has the least true error of those it could make good
+  enough (the squared error of its pixels that are not far, summed, within
+  the mean rule's limit for all the changed pixels; its far ones in at most
+  64 cells of RGB space, 8 levels a side): the far pixels are grouped by cell
+  and, in order of their error, each group's mean colour is put in a free
+  entry, or in the entry freed by merging the two entries whose merge costs
+  least (Ward's criterion, weighted by the changed pixels each serves: at
+  first those it is the nearest colour of in the frame; a group's far pixels
+  then leave those entries for the colour that takes them, and a merged entry
+  serves the pixels of both; an entry that serves no changed pixel costs
+  nothing), while the group's error pays for it; a frame that would need
+  more than 16 colours added is a new scene, and a palette is learned
+  instead. A frame written in any but the global palette carries it as its
+  own local colour table, with
+  the same transparent index (unused entries repeat its first colour), and an
+  exact, patched or learned one becomes the carried palette once its frame is
+  written. So a colour that appears only later (a dialog, a new page, a
+  scroll into a photo, a small badge) is drawn in colours of its own, a
+  scroll is written in the palette its first frame was given, patched when a
+  colour it lacks comes into view, without learning another; a later frame of
+  more than 255 colours is approximated, like the first. Which palette is
+  matched first is predicted from a sample of the changed pixels (all of them
+  up to 16,384, `DECISION_SAMPLES`; else one from each run, at an offset
+  hashed from the run's number): the global or the carried one if good
+  enough on the sample, else the exact one, else the one a patch looks able
+  to fix, else the learned one if good enough there, else the one of least
+  error there. The matching pass tallies the true error and the far pixels
+  over every changed pixel; when the palette tried is not good enough, each
+  other one in the order is tried (a patched or exact one matched at once,
+  any other summed only until it shows it can neither be good enough, nor
+  beat the best so far, nor be patched), one good enough is written at once,
+  and when none is, the one of least true error is written. Guarantee: a
+  later frame is written in a palette that is good enough whenever one of
+  the six (those there are for it) is, else in the one of least true error;
+  so every frame after the first meets the mean rule with at most 16 changed
+  pixels farther than 111 from the colour they show unless no palette tried
+  can, and a change of at most 255 colours is written exactly unless the
+  global or the carried palette is good enough already. A feature of more
+  than 16 pixels that far from every colour of the palettes is drawn in a
+  wrong colour only where neither a patch (its colours in too many cells,
+  more than 16 to add, or not worth an entry in a palette whose every entry
+  serves many pixels) nor learning keeps it; one of 16 pixels or fewer may
+  be. The
+  encoder keeps the colour the GIF shows at every pixel: when more
+  than a fifth of the sample would be written as the colour already shown
+  there (on video, about half its changed pixels), every pixel of the frame
+  that would is written transparent instead, the frame's rectangle shrinks to
+  the pixels left, and the picture is the same (such frames are about a
+  quarter smaller); a frame left with nothing to write adds its time to the
+  frame before, as an identical one does.
 - **`options.quality`** (1–30, default 10, from `start_recording`) is
   NeuQuant's sampling factor: a palette is learned from one pixel in
   `quality`, so 1 is the most faithful palette and the slowest, 30 the
@@ -819,7 +940,9 @@ encoder is the Rust crate `wasm/gif-encoder/`):
   WebAssembly in the bundle, is `not_supported` with
   `requires: "gif_encoder_bundle"` from `start_recording`. A failure while
   recording (the worker fails, even while it waits for the next frame with no
-  request in flight, or a capture cannot be decoded) stops the recording at
+  request in flight, a capture cannot be decoded, or the encoder cannot have
+  the memory a frame or the GIF needs, even with the capture pass's kept rows
+  let go: its message says so) stops the recording at
   once and releases the worker; the next `stop_recording` and every `export`
   then fail with `internal_error` naming what was being done (`data.phase`,
   e.g. `decode and add a frame`, or `wait for the next frame`). Releasing the
@@ -829,6 +952,34 @@ encoder is the Rust crate `wasm/gif-encoder/`):
   that stays silent fails the recording the same way (`data.phase`,
   `data.timeoutMs`) and is terminated. The limit is per request, so the
   length of a recording never reaches it.
+- **Captures are paced by a tick worker.** A timer on the background page
+  itself fires about 100 ms late in Safari unless another event wakes the page
+  first, so a 200 ms interval would tick about every 300 ms (about 3.4 captures
+  a second, not 5); a message from a Worker wakes the page at once. Each
+  recording starts a dedicated Worker of its own, `tick-worker.js` (started with
+  `runtime.getURL` and listed in `web_accessible_resources`), that posts a tick
+  message every 200 ms (`CAPTURE_INTERVAL_MS`), and the page starts a capture on
+  each one. The worker keeps a schedule of deadlines (start + n × 200 ms on its
+  own clock): after each tick it reads its clock, and that reading picks the
+  next deadline the clock has not reached and the wait for it, so a late tick
+  does not shift the ones after it, and a deadline already passed when the
+  worker is ready to wait for it is skipped, not ticked late. Ticks have no
+  minimum spacing: after a late tick the next deadline still comes on time, so
+  two ticks can be less than 200 ms apart. The page takes a message as a tick
+  only when its deadline number is a positive whole number greater than the
+  last one it took. The rest of the pacing is the same as for any timer: one
+  capture at a time, a tick that comes while one is outstanding takes none,
+  the caps and the stop are checked at each tick. The worker is terminated
+  whenever the recording's timer is cleared (stop, a cap, a failure, `clear`,
+  the tab's closing), and a tick that arrives after is ignored. It is never
+  needed: a page that cannot start it, a worker that raises an `error` or
+  `messageerror` event before or during the recording, or a worker whose
+  ticks do not reach the page for 5 intervals (1 s) after its start or its
+  last tick and then for one interval more (a grace period for ticks already
+  queued behind the page's own timer, as after a stretch in which the page
+  could not run), leaves the recording ticking from the page's own timer from
+  that moment, and no tool result, schema or wire shape tells the difference
+  (the finished-recording log line above does).
 - **`stop_recording` and `export` wait up to 5 minutes for their reply**
   (`ToolDispatcher.gifDrainTimeout`, not the 30 s of every other call),
   because they first wait for the queued captures. A full queue (about 50
@@ -1783,7 +1934,7 @@ graceful failures or partial results rather than wire-level errors.
 | **Synthetic events are not `isTrusted`** (fallback path only) | `form_input`, `computer` (mouse fallback path) | `computer` mouse actions (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `hover`, `scroll`) use a dual-path strategy. **Fast-path**: when Safari is the key window AND the front window's tab URL matches the target tab, events are dispatched as trusted CGEvents via the HID event tap (`isTrusted: true`); the response carries `method: "native"`. **Fallback**: any predicate miss silently falls back to synthetic DOM events injected into the page via the JS handler (`isTrusted: false`). `form_input` is always synthetic. Sites that gate on `event.isTrusted` (anti-bot protections, native-menu triggers, browser-gated dialogs) may not respond on the fallback path. Keyboard input (`type`, `key`) is always native CGEvent (`isTrusted: true`); typing and plain (unmodified) keys reach Safari whether or not it is the active app, but a chord with the command key (e.g. `cmd+a`) takes effect only while Safari is the active app (the page still receives it as a trusted key event; the connector never activates Safari, so bring Safari forward first or use `triple_click` / `javascript_tool`). For `type` and `key` the dispatcher makes a `_resolveOnly` JS hop to look up the target tab's URL, then calls `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`, which iterates Safari's windows via AppleScript and matches on `URL of current tab of window N` to reorder the window stack WITHOUT activating Safari at the macOS app level. The mouse path never reorders windows or activates Safari. The following actions cannot be performed at all: native file picker dialogs, WebAuthn/passkey prompts, `beforeunload` dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets. |
 | **`gif_creator` viewport-only, active tab only, export to a file** | `gif_creator`                              | Frames are the visible viewport at its size in CSS pixels, captured only while the tab is the active tab of its window, as checked just before and just after each capture (at other times nothing is captured: the GIF holds the frame before and `uncapturedMs` says for how long; the recorder never activates the tab, and selecting another tab of the window, which `tabs_create` and a `computer` `screenshot` of another tab both do, ends the captures until the tab is selected again; a switch to another tab and back between the two checks is not seen, and that capture holds the other tab's pixels); no click / label / progress overlays. The GIF is encoded while recording, and `export` saves it (at most 50,000,000 bytes: the recording stops before it grows past that) to `Caches/recordings/` and returns `path` — there is no browser download or `downloadId`. `options.quality` is read from `start_recording`. See [Result data: `gif_creator` export](#result-data-gif_creator-export). |
 | **`gif_creator` bounded recording (auto-stop, skipped captures)** | `gif_creator`                                           | Recording sessions are capped at `MAX_FRAMES = 6000` (~20 minutes at the ~5 fps capture rate), `MAX_RECORDING_MS = 20 * 60 * 1000` (20-minute ceiling; every capture time and the GIF's end are clamped to it) and a GIF of `GIF_EXPORT_MAX_BYTES = 50,000,000` (the encoder refuses the frame that would pass it). When a cap is reached the recording stops (the timer is cleared at once) and the GIF so far is finished. A subsequent `stop_recording` returns its counts (no final frame is taken past a cap), and its result, like `export`'s, carries `stoppedBy` (`max_frames`, `max_duration`, `max_gif_bytes`: the cap that decided where the GIF ends, a refused frame over any other) and `limit` (the cap's value) so the caller can tell the recording ended early; both are absent when no cap was involved. Captures waiting for the encoder are bounded by `MAX_QUEUED_CAPTURE_BYTES = 100,000,000`; a capture that does not fit is skipped, the frame before stays on screen longer, and `skippedFrames` (present only when not 0) counts them. Time in which nothing could be captured is `uncapturedMs` (present only when not 0); the GIF holds the frame before through it. See `src/extension/capture/gif-creator.ts` and `gif-stream.ts`. |
-| **`gif_creator` lifecycle quirks**                  | `gif_creator`                                           | Two idempotency flags surface in the result envelope so callers can disambiguate the lifecycle without pre-checking state: (1) `start_recording` against a tab that's *already* recording returns `{ok: true, alreadyRecording: true, ...counts}` with counts reflecting the pre-existing session (no new interval is scheduled); (2) `stop_recording` against a tab with no recording to stop returns `{ok: true, notStarted: true, frameCount: 0, durationMs: 0}` (no timer was scheduled or cleared). The `notStarted` case covers stop-without-start, a start that failed (a `stop_recording` during `start_recording`'s setup waits for it), AND **stop-after-stop**: once a `stop_recording` has reported a recording's stop, a later one returns the zeroed `notStarted` envelope, NOT the reported `frameCount` / `durationMs` (`stop_recording` calls that arrive while the recording is still stopping all get its counts). Callers wanting the just-stopped recording's frame count must read it from that `stop_recording` response or via `export`. Both flags are absent on the "normal" path — present `=== true` only on the edge case. **`durationMs` semantics:** on `stop_recording` and `export`, how long the GIF plays (the sum of its delays), which covers the recording from `start_recording` to the stop or the cap that ended it (for an `export` of a running recording, to the moment it was asked for), on `performance.now()` and never going backwards, at most 20 minutes, plus at most a few hundredths of a second for frames shown less than the shortest GIF delay (see [Result data: `gif_creator` export](#result-data-gif_creator-export)); on `start_recording` (and its `alreadyRecording` echo), the recording's time so far. There is no pause/resume API: a fresh `start_recording` after `stop_recording` is a clean slate (the previous GIF is dropped). **Background-page unload:** the recording (its timer, its worker, its GIF) lives in the background page's memory; if Safari unloads the page, the recording is gone: the next `stop_recording` reports `notStarted` and `export` is `invalid_state`. **Worker memory:** the encoder's WebAssembly memory grows to what the largest frame needs (two RGBA copies of it, the GIF so far, the palettes) and is not returned while the worker lives, which is until the recording stops: about 120 MB measured for a GIF of 4112 × 2476 pixels, and it scales with the GIF's pixel count (the GIF is the viewport's size in CSS pixels, see above). |
+| **`gif_creator` lifecycle quirks**                  | `gif_creator`                                           | Two idempotency flags surface in the result envelope so callers can disambiguate the lifecycle without pre-checking state: (1) `start_recording` against a tab that's *already* recording returns `{ok: true, alreadyRecording: true, ...counts}` with counts reflecting the pre-existing session (no new interval is scheduled); (2) `stop_recording` against a tab with no recording to stop returns `{ok: true, notStarted: true, frameCount: 0, durationMs: 0}` (no timer was scheduled or cleared). The `notStarted` case covers stop-without-start, a start that failed (a `stop_recording` during `start_recording`'s setup waits for it), AND **stop-after-stop**: once a `stop_recording` has reported a recording's stop, a later one returns the zeroed `notStarted` envelope, NOT the reported `frameCount` / `durationMs` (`stop_recording` calls that arrive while the recording is still stopping all get its counts). Callers wanting the just-stopped recording's frame count must read it from that `stop_recording` response or via `export`. Both flags are absent on the "normal" path — present `=== true` only on the edge case. **`durationMs` semantics:** on `stop_recording` and `export`, how long the GIF plays (the sum of its delays), which covers the recording from `start_recording` to the stop or the cap that ended it (for an `export` of a running recording, to the moment it was asked for), on `performance.now()` and never going backwards, at most 20 minutes, plus at most a few hundredths of a second for frames shown less than the shortest GIF delay (see [Result data: `gif_creator` export](#result-data-gif_creator-export)); on `start_recording` (and its `alreadyRecording` echo), the recording's time so far. There is no pause/resume API: a fresh `start_recording` after `stop_recording` is a clean slate (the previous GIF is dropped). **Background-page unload:** the recording (its timer, its worker, its GIF) lives in the background page's memory; if Safari unloads the page, the recording is gone: the next `stop_recording` reports `notStarted` and `export` is `invalid_state`. **Worker memory:** the encoder's WebAssembly memory grows to what the largest frame needs (three buffers of 4 bytes a pixel: the input, the frame before and the colours the GIF shows; the GIF so far; the palettes and their colour cells) and to the capture pass's kept rows (the last capture's rows as stored, about 4 bytes a pixel of the capture: 40.7 MB for a 4112 × 2476 capture, held from the first capture the pass decodes), and is not returned while the worker lives, which is until the recording stops: about 219 MB measured for a GIF of 4112 × 2476 pixels from six captures of that size, the GIF itself growing toward its 50 MB cap, and 108 MB for a GIF of 2056 × 1238 from 2× captures; it scales with the GIF's and the captures' pixel counts (the GIF is the viewport's size in CSS pixels, see above). When the browser will not let it grow further, the kept rows are let go for the rest of the recording (captures are then decoded whole, the GIF the same), and when even that is not enough the recording fails with an `internal_error` saying memory could not grow; it never aborts the worker. |
 | **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** when the page refuses the inline script itself, `javascript_tool` returns an error `{name, message}` whose `name` is the thrown error's name (e.g. `TypeError`) and whose `message` is `javascript_tool cannot run code on this page: it blocks eval and refused the inline script (<browser message>). Use read_page, find or get_page_text instead.` When the script is accepted but never reports back (the page's CSP blocked it, or the code is not a single expression: statements and declarations need eval), the result is an `EvalError` (a result, not a tool error): `This page blocks eval, so the code ran as an inline script, and it never reported back: either the page's CSP blocked it, or the code is not a single expression (statements and declarations need eval). Retry with one expression, e.g. (() => { …; return x; })(); if that also fails, use read_page, find or get_page_text.` **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the strict-CSP eval limit. |
 | **A page the extension cannot script (e.g. a bare-host redirect step)** | `navigate` (and the next DOM-reading or page-acting call on that tab) | Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the top-level frame loaded — but the *next* call that runs the extension's script in that tab (`read_page`, `find`, `get_page_text`, `javascript_tool`, `form_input`, `computer` page work) fails. Every such failure for a tab that still exists is one `internal_error`, built in one place (`callExecuteScript`, `src/shared/execute-script.ts`; a missing tab is still `tab_not_found`): `<tool>: Safari would not run the extension's script in tab N (<Safari's message>). The tab may show a page extensions cannot script (a browser page, an error page or a redirect step); navigate it to an ordinary page (for a bare host, a path under it, e.g. /login) and retry.` The connector does NOT auto-detect-and-retry: the failure surfaces only on the follow-up call, not at `navigate` time, and `navigate` only waits for the load (see "`navigate` load wait"), it does not probe the frame. **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host — or re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry. |
 | **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the encoder worker and a GIF of up to 50 MB do not fit the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |

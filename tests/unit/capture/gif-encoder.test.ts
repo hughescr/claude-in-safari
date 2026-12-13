@@ -277,33 +277,54 @@ describe('buildWorkerGifEncoder', () => {
 
     describe('captures decoded by the worker', () => {
         const IMAGES: ImageFakeOptions = { bitmap: { width: 2 * W, height: 2 * H } };
-        const image: GifFrameImage = { png: new Blob([new Uint8Array([1])]), size: { width: 2 * W, height: 2 * H }, fit: { width: W, height: H } };
+        /** A stand-in capture (one byte: the image fakes decode nothing, and the capture pass refuses it). */
+        const image = (): GifFrameImage => ({ png: new Uint8Array([1]), size: { width: 2 * W, height: 2 * H }, fit: { width: W, height: H } });
 
-        it('sends each capture as it is, with its capture time, and the GIF is made from what the worker decoded', async () => {
+        it('sends each capture\'s PNG with its capture time, its buffer transferred, and the GIF is made from what the worker decoded', async () => {
             await withImageFakes(IMAGES, async () => {
                 const host = makeHost();
                 const session = await started(host);
                 expect(session.decodesImages).toBe(true);
-                await session.addFrameImage(image, 0);
-                const second = await session.addFrameImage(image, 15);
+                const first = image();
+                const buffer = first.png.buffer;
+                const added = await session.addFrameImage(first, 0);
+                const second = await session.addFrameImage(image(), 15);
                 const finished = await session.finish(40);
                 const gif = decodeGif(finished.gif);
                 session.close();
                 // The fakes draw every capture alike, so the encoder folds the second into the first's delay.
                 expect(gif.frames.map(f => f.delayCs)).toEqual([40]);
                 expect(second.stats.folded).toBe(1);
+                expect(added).toMatchObject({ decodedBy: 'image', fusedMiss: 'the PNG is damaged or cut short' });
                 const worker = onlyWorker(host);
                 expect(worker.posted.map(r => r.type)).toEqual(['open', 'start', 'frameImage', 'frameImage', 'finish']);
-                expect(worker.posted[3]).toEqual({ type: 'frameImage', image, atCs: 15 });
-                // The PNG travels as a Blob: nothing to transfer.
-                expect(worker.transfers[2]).toEqual([]);
+                expect(worker.posted[3]).toEqual({ type: 'frameImage', image: image(), atCs: 15 });
+                // The PNG's own buffer is transferred, not copied.
+                expect(worker.transfers[2]).toEqual([buffer]);
             });
         });
 
-        it('says how it decodes: in one createImageBitmap call', async () => {
+        it('copies the PNG for the transfer when its bytes are part of a larger buffer', async () => {
+            await withImageFakes(IMAGES, async () => {
+                const host = makeHost();
+                const session = await started(host);
+                const shared = new Uint8Array([9, 1, 9]);
+                await session.addFrameImage({ ...image(), png: shared.subarray(1, 2) }, 0);
+                session.close();
+                const sent = onlyWorker(host).transfers[2]?.[0];
+                expect(sent).not.toBe(shared.buffer);
+                expect([...new Uint8Array(sent ?? new ArrayBuffer(0))]).toEqual([1]);
+                expect([...shared]).toEqual([9, 1, 9]);
+            });
+        });
+
+        it('says how it decodes: the capture pass, else one createImageBitmap call', async () => {
             await withImageFakes(IMAGES, async () => {
                 const session = await buildWorkerGifEncoder(makeHost()).open(OPTIONS);
-                expect(session.decodePath).toBe('the GIF worker decodes and scales each capture in one createImageBitmap call');
+                expect(session.decodePath).toBe(
+                    'the GIF worker decodes the captures: one that fills the GIF at 1, 2 or 3 times its size in the encoder\'s WebAssembly capture pass, '
+                    + 'any other (or one the pass refuses) with the browser\'s decoder, where one createImageBitmap call decodes and scales it'
+                );
                 session.close();
             });
         });
@@ -312,7 +333,9 @@ describe('buildWorkerGifEncoder', () => {
             await withImageFakes({ ...IMAGES, honoursResize: false }, async () => {
                 const session = await buildWorkerGifEncoder(makeHost()).open(OPTIONS);
                 expect(session.decodesImages).toBe(true);
-                expect(session.decodePath).toBe('the GIF worker decodes the captures; createImageBitmap ignores resize options there, so it scales them with canvas draws');
+                expect(session.decodePath).toEndWith(
+                    'with the browser\'s decoder, where createImageBitmap decodes it and canvas draws scale it (createImageBitmap ignores resize options there)'
+                );
                 session.close();
             });
         });
@@ -332,7 +355,7 @@ describe('buildWorkerGifEncoder', () => {
         it('fails a decode with an internal_error naming the phase', async () => {
             await withImageFakes({ ...IMAGES, decodeFails: true }, async () => {
                 const session = await started(makeHost());
-                const err = await session.addFrameImage(image, 0).catch((error: unknown) => error);
+                const err = await session.addFrameImage(image(), 0).catch((error: unknown) => error);
                 expect(err).toBeInstanceOf(InternalError);
                 expect((err as Error).message).toBe(
                     'gif_creator: the GIF encoder failed while trying to decode and add a frame: gif_creator: could not decode a capture: the image could not be decoded'
@@ -347,7 +370,7 @@ describe('buildWorkerGifEncoder', () => {
                 const host = makeHost({ silence });
                 const session = await started(host);
                 silence.on = true;
-                const frame = session.addFrameImage(image, 0).catch((error: unknown) => error);
+                const frame = session.addFrameImage(image(), 0).catch((error: unknown) => error);
                 await flushMicrotasks();
                 const waiting = host.timeouts.started.at(-1);
                 expect(waiting?.ms).toBe(GIF_WORKER_REQUEST_TIMEOUT_MS);

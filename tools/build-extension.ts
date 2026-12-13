@@ -3,12 +3,13 @@
  * Build step: bundle the TypeScript extension sources under `src/extension/`
  * into the Safari Web Extension layout under `app/Extension/Resources/`.
  *
- * Five entry points:
+ * Six entry points:
  *   - `src/extension/background/index.ts`      → `background.js` (persistent background page, IIFE)
  *   - `src/extension/content/index.ts`         → `content.js`    (content script, ESM)
  *   - `src/extension/shims/page-world/index.ts` → `page-world.js` (page-main-world IIFE)
  *   - `src/extension/shims/regex-worker/index.ts` → `regex-worker.js` (dedicated Worker, IIFE)
  *   - `src/extension/capture/gif-worker.ts`    → `gif-worker.js` (dedicated Worker, IIFE)
+ *   - `src/extension/capture/tick-worker.ts`   → `tick-worker.js` (dedicated Worker, IIFE)
  *
  * `gif-worker.js` embeds the WebAssembly module built from `wasm/gif-encoder/`
  * (judgment call #4).
@@ -121,6 +122,13 @@ const REGEX_WORKER_ENTRY = path.resolve(SRC_EXT, 'shims/regex-worker/index.ts');
  * encoder (`gif-worker.js`; judgment call #4).
  */
 const GIF_WORKER_ENTRY = path.resolve(SRC_EXT, 'capture/gif-worker.ts');
+
+/**
+ * Dedicated Web Worker that paces a `gif_creator` recording's captures: it
+ * posts a tick message every interval (`tick-worker.js`). Standalone, and
+ * listed in `web_accessible_resources` like the other Worker scripts.
+ */
+const TICK_WORKER_ENTRY = path.resolve(SRC_EXT, 'capture/tick-worker.ts');
 
 /** The tracked stub of the module's embedded bytes; the build swaps in {@link GIF_WASM_BYTES_GENERATED} while bundling the worker. */
 const GIF_WASM_BYTES_STUB = path.resolve(SRC_EXT, 'capture/gif-wasm-bytes.ts');
@@ -524,6 +532,18 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     });
     await assertGifWasmEmbedded(gifWorker.path, gifWasmBase64);
 
+    // ── 1b'. tick-worker.js ─────────────────────────────────────────────────
+    // The gif_creator recording's capture pacer: a tiny IIFE classic dedicated
+    // Worker the background page starts with
+    // `new Worker(runtime.getURL('tick-worker.js'))`. It posts a message every
+    // interval, which wakes the page on time (a timer on the page itself fires
+    // late in Safari). Standalone, no plugins.
+    const tickWorker = await bundleOne({
+        entrypoint: TICK_WORKER_ENTRY,
+        outFile:    'tick-worker.js',
+        format:     'iife',
+    });
+
     // ── 1c. generated page-world-fn.ts ──────────────────────────────────────
     // Emit the `installPageWorldShim` wrapper TS module with the page-world
     // IIFE pasted verbatim into its body. The background bundle (built next)
@@ -581,7 +601,7 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // aren't part of the bundler graph, so we copy them explicitly.
     const assets = await copyTree(ASSETS_DIR, OUT_DIR);
 
-    const artifacts: readonly BuiltArtifact[] = [pageWorld, regexWorker, gifWorker, background, content, ...assets];
+    const artifacts: readonly BuiltArtifact[] = [pageWorld, regexWorker, gifWorker, tickWorker, background, content, ...assets];
     const totalBytes = artifacts.reduce((sum, a) => sum + a.bytes, 0);
     return { artifacts, totalBytes };
 }

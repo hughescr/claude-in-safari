@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
-import { decodeGif } from '../../helpers/gif-decode';
+import { decodeGif, meanChannelError } from '../../helpers/gif-decode';
 import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../helpers/gif-wasm';
 import { type ImageFakeOptions, withImageFakes } from '../../helpers/image-fakes';
+import { type PngOptions, capturePassReference, encodePng } from '../../helpers/png';
 import type { GifFrameImage } from '@/extension/capture/gif-pixels';
 import { type GifWorkerReply, type GifWorkerRequest, installGifWorker } from '@/extension/capture/gif-worker';
 import type { PixelSize } from '@/extension/capture/screenshot-scale';
@@ -68,9 +69,21 @@ function openRequest(quality = 10, maxBytes = 1_000_000_000): GifWorkerRequest {
 
 const START: GifWorkerRequest = { type: 'start', width: W, height: H };
 
-/** A capture: `png` is a stand-in (the image fakes decode nothing), `size` its device size, drawn at `fit`. */
+/**
+ * A capture: `png` is a stand-in, one byte (the image fakes decode nothing;
+ * the capture pass refuses it as damaged), `size` its device size, drawn at
+ * `fit`.
+ */
 function capture(size?: PixelSize, fit?: PixelSize, tag = 1): GifFrameImage {
-    return { png: new Blob([new Uint8Array([tag])]), size: size ?? { width: 2 * W, height: 2 * H }, fit: fit ?? { width: W, height: H } };
+    return { png: new Uint8Array([tag]), size: size ?? { width: 2 * W, height: 2 * H }, fit: fit ?? { width: W, height: H } };
+}
+
+/** The capture pass's answer to a stand-in PNG. */
+const DAMAGED = 'the PNG is damaged or cut short';
+
+/** A real PNG of `pageFrame` at twice the GIF's size, which the capture pass takes. */
+function realCapture(step = 0, options: PngOptions = {}): GifFrameImage {
+    return { png: encodePng(pageFrame(2 * W, 2 * H, step), 2 * W, 2 * H, options), size: { width: 2 * W, height: 2 * H }, fit: { width: W, height: H } };
 }
 
 /** The last reply, which must be `done`: the GIF. */
@@ -98,8 +111,8 @@ describe('the GIF worker', () => {
         expect(scope.replies[0]?.type).toBe('opened');
         expect(scope.replies[1]).toEqual({ type: 'ok' });
         expect(scope.replies.slice(2, 4)).toEqual([
-            { type: 'added', fits: true, stats: { gifBytes: expect.any(Number), folded: 0, localPalettes: 0 } },
-            { type: 'added', fits: true, stats: { gifBytes: expect.any(Number), folded: 0, localPalettes: 0 } },
+            { type: 'added', fits: true, stats: { gifBytes: expect.any(Number), folded: 0, localPalettes: 0, carriedPalettes: 0, patchedPalettes: 0, unchangedRows: 0 }, decodedBy: 'page' },
+            { type: 'added', fits: true, stats: { gifBytes: expect.any(Number), folded: 0, localPalettes: 0, carriedPalettes: 0, patchedPalettes: 0, unchangedRows: 0 }, decodedBy: 'page' },
         ]);
         const gif = doneGif(scope);
         expect(scope.transfers[4]?.[0]?.byteLength).toBe(gif.byteLength);
@@ -256,6 +269,53 @@ describe('the GIF worker', () => {
             });
         });
 
+        it('takes a capture that fills the GIF at twice its size through the capture pass, with no image API call', async () => {
+            await withImageFakes(IMAGES, async (calls) => {
+                const scope = workerScope(() => wasm);
+                await run(scope, openRequest(), START, { type: 'frameImage', image: realCapture(0), atCs: 0 }, { type: 'frameImage', image: realCapture(3), atCs: 10 });
+                expect(scope.replies.slice(2)).toEqual([
+                    { type: 'added', fits: true, stats: expect.any(Object), decodedBy: 'fused' },
+                    { type: 'added', fits: true, stats: expect.any(Object), decodedBy: 'fused' },
+                ]);
+                const probe = calls.bitmaps.length;
+                expect(probe).toBe(1);
+                expect(calls.readbacks).toBe(0);
+                await run(scope, { type: 'finish', endCs: 20 });
+                const gif = decodeGif(doneGif(scope));
+                expect(gif.frames).toHaveLength(2);
+                // The first frame is the box average of the capture, in the GIF's palette.
+                const expected = capturePassReference(pageFrame(2 * W, 2 * H, 0), 2 * W, 2 * H, 2);
+                expect(meanChannelError(gif.frames[0]?.picture ?? new Uint8Array(0), expected)).toBeLessThan(4);
+            });
+        });
+
+        it('decodes a capture the capture pass refuses with the browser\'s decoder, saying why', async () => {
+            await withImageFakes(IMAGES, async (calls) => {
+                const scope = workerScope(() => wasm);
+                const profiled = realCapture(0, { chunks: [{ type: 'gAMA', data: new Uint8Array([0, 0, 0xB1, 0x8F]) }] });
+                await run(scope, openRequest(), START, { type: 'frameImage', image: profiled, atCs: 0 }, { type: 'frameImage', image: capture(), atCs: 10 });
+                expect(scope.replies.slice(2)).toEqual([
+                    { type: 'added', fits: true, stats: expect.any(Object), decodedBy: 'image', fusedMiss: expect.stringContaining('colour-managed') },
+                    { type: 'added', fits: true, stats: expect.any(Object), decodedBy: 'image', fusedMiss: DAMAGED },
+                ]);
+                expect(calls.bitmaps.filter(b => b.source === 'blob')).toHaveLength(2);
+            });
+        });
+
+        it('sends a capture drawn smaller than the GIF, or at another scale, straight to the browser\'s decoder', async () => {
+            await withImageFakes(IMAGES, async () => {
+                const scope = workerScope(() => wasm);
+                const centred = realCapture(0);
+                centred.fit = { width: 32, height: H };
+                const fourTimes = capture({ width: 4 * W, height: 4 * H }, { width: W, height: H });
+                await run(scope, openRequest(), START, { type: 'frameImage', image: centred, atCs: 0 }, { type: 'frameImage', image: fourTimes, atCs: 10 });
+                expect(scope.replies.slice(2)).toEqual([
+                    { type: 'added', fits: true, stats: expect.any(Object), decodedBy: 'image' },
+                    { type: 'added', fits: true, stats: expect.any(Object), decodedBy: 'image' },
+                ]);
+            });
+        });
+
         it('decodes a capture at its own size with no resize options, and draws it as it is', async () => {
             await withImageFakes({ bitmap: { width: W, height: H } }, async (calls) => {
                 const scope = workerScope(() => wasm);
@@ -347,13 +407,24 @@ describe('the GIF worker', () => {
             });
         });
 
-        it('replies error when a capture cannot be decoded, and drops the recording', async () => {
+        it('replies error when a capture cannot be decoded, saying why the capture pass refused it, and drops the recording', async () => {
             await withImageFakes({ ...IMAGES, decodeFails: true }, async () => {
                 const scope = workerScope(() => wasm);
                 await run(scope, openRequest(), START, { type: 'frameImage', image: capture(), atCs: 0 }, { type: 'frameImage', image: capture(), atCs: 10 });
                 expect(scope.replies.slice(2)).toEqual([
-                    { type: 'error', message: 'gif_creator: could not decode a capture: the image could not be decoded' },
+                    { type: 'error', message: 'gif_creator: could not decode a capture: the image could not be decoded', fusedMiss: DAMAGED },
                     { type: 'error', message: 'gif_creator: the GIF worker has no open recording' },
+                ]);
+            });
+        });
+
+        it('replies error with no refusal when a capture the capture pass never saw cannot be decoded', async () => {
+            await withImageFakes({ ...IMAGES, decodeFails: true }, async () => {
+                const scope = workerScope(() => wasm);
+                // Drawn at another size than a whole multiple of the GIF's: straight to the browser's decoder.
+                await run(scope, openRequest(), START, { type: 'frameImage', image: capture({ width: 100, height: 70 }), atCs: 0 });
+                expect(scope.replies.slice(2)).toEqual([
+                    { type: 'error', message: 'gif_creator: could not decode a capture: the image could not be decoded' },
                 ]);
             });
         });
@@ -378,7 +449,7 @@ describe('the GIF worker', () => {
             const scope = workerScope(() => wasm);
             await run(scope, openRequest(), START, { type: 'frameImage', image: capture(), atCs: 0 });
             expect(scope.replies[0]).toEqual({ type: 'opened', decode: { available: false, missing: 'createImageBitmap' } });
-            expect(scope.replies[2]).toEqual({ type: 'error', message: 'gif_creator: the GIF worker cannot decode images' });
+            expect(scope.replies[2]).toEqual({ type: 'error', message: 'gif_creator: the GIF worker cannot decode images', fusedMiss: DAMAGED });
         });
 
         it('answers requests in the order they arrived although decoding is asynchronous', async () => {

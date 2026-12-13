@@ -20,6 +20,8 @@ export interface DecodedGifFrame {
     disposal:     number
     /** Whether the frame carries a colour table of its own. */
     localPalette: boolean
+    /** The colour table the frame's indices refer to (its own, else the global one): RGB. */
+    palette:      Uint8Array
     /** The composited picture after this frame: RGB, logical-screen sized. */
     picture:      Uint8Array
 }
@@ -30,6 +32,8 @@ export interface DecodedGif {
     height:      number
     /** Entries in the global colour table. */
     paletteSize: number
+    /** The global colour table: RGB, `paletteSize` entries. */
+    palette:     Uint8Array
     /** The NETSCAPE2.0 loop count (0: forever), or undefined without the extension. */
     loopCount:   number | undefined
     frames:      DecodedGifFrame[]
@@ -95,7 +99,17 @@ class BitReader {
         }
         return code;
     }
+
+    /** Whether nothing is left but zero bits padding the last byte read. */
+    public atPaddedEnd(): boolean {
+        const used = Math.ceil(this.#bit / 8);
+        const pad = this.#bit & 7;
+        return used === this.data.length && (pad === 0 || ((this.data[used - 1] ?? 0) >> pad) === 0);
+    }
 }
+
+/** The most entries a GIF code table holds (12-bit codes). */
+const MAX_CODES = 4096;
 
 /** The LZW string table: the codes seen so far and the code width. */
 class LzwTable {
@@ -114,15 +128,20 @@ class LzwTable {
         this.#previous = undefined;
     }
 
-    /** The indices `code` stands for, adding the table entry it implies. */
+    /**
+     * The indices `code` stands for, adding the table entry it implies. A code
+     * past the table's next one, or that next one (a string its own first index
+     * ends, `KwKwK`) with no code before it since a clear, is refused.
+     */
     public next(code: number): number[] {
         const previous = this.#previous;
-        const known = code < this.#entries.length ? this.#entries[code] : undefined;
-        if(known === undefined && previous === undefined) {
-            throw new RangeError(`LZW code ${code.toString()} with no previous entry`);
+        const next = this.#entries.length;
+        const known = code < next ? this.#entries[code] : undefined;
+        if(code > next || (known === undefined && previous === undefined)) {
+            throw new RangeError(`LZW code ${code.toString()} past the table's next code ${next.toString()}`);
         }
         const entry = known ?? [...previous ?? [], previous?.[0] ?? 0];
-        if(previous !== undefined && this.#entries.length < 4096) {
+        if(previous !== undefined && next < MAX_CODES) {
             this.#entries.push([...previous, entry[0] ?? 0]);
             if(this.#entries.length === 1 << this.codeSize && this.codeSize < 12) {
                 this.codeSize += 1;
@@ -133,24 +152,41 @@ class LzwTable {
     }
 }
 
-/** LZW-decode `data` (minimum code size `minCodeSize`) into `pixelCount` palette indices. */
+/**
+ * LZW-decode `data` (minimum code size `minCodeSize`, 2 to 8) into `pixelCount`
+ * palette indices, strictly: the codes must end with the end-of-information
+ * code, hold exactly `pixelCount` indices (none beyond the image) and be
+ * followed by nothing but the zero bits padding their last byte.
+ */
 function lzwDecode(data: Uint8Array, minCodeSize: number, pixelCount: number): Uint8Array {
+    if(minCodeSize < 2 || minCodeSize > 8) {
+        throw new RangeError(`LZW minimum code size ${minCodeSize.toString()} is outside 2 to 8`);
+    }
     const clear = 1 << minCodeSize;
     const out = new Uint8Array(pixelCount);
     const table = new LzwTable(minCodeSize);
     const bits = new BitReader(data);
     let written = 0;
-    for(let code = bits.read(table.codeSize); code !== undefined && code !== clear + 1 && written < pixelCount; code = bits.read(table.codeSize)) {
+    for(let code = bits.read(table.codeSize); code !== clear + 1; code = bits.read(table.codeSize)) {
+        if(code === undefined) {
+            throw new RangeError(`LZW data end with no end-of-information code, after ${written.toString()} of ${pixelCount.toString()} pixels`);
+        }
         if(code === clear) {
             table.reset();
             continue;
         }
-        const entry = table.next(code).slice(0, pixelCount - written);
+        const entry = table.next(code);
+        if(written + entry.length > pixelCount) {
+            throw new RangeError(`LZW data hold pixels beyond the image's ${pixelCount.toString()}`);
+        }
         out.set(entry, written);
         written += entry.length;
     }
     if(written !== pixelCount) {
         throw new RangeError(`LZW data held ${written.toString()} of ${pixelCount.toString()} pixels`);
+    }
+    if(!bits.atPaddedEnd()) {
+        throw new RangeError('LZW data go on after the end-of-information code');
     }
     return out;
 }
@@ -193,8 +229,12 @@ function readImage(reader: Reader, gif: DecodedGif, globalPalette: Uint8Array, p
     const minCodeSize = reader.byte();
     const indices = lzwDecode(reader.subBlocks(), minCodeSize, width * height);
     const transparent = control?.transparent;
+    const entries = palette.length / 3;
     for(const [i, index] of indices.entries()) {
         if(index !== transparent) {
+            if(index >= entries) {
+                throw new RangeError(`colour index ${index.toString()} is past the colour table's ${entries.toString()} entries`);
+            }
             const x = left + (i % width);
             const y = top + Math.floor(i / width);
             picture.set(palette.subarray(index * 3, index * 3 + 3), (y * gif.width + x) * 3);
@@ -209,6 +249,7 @@ function readImage(reader: Reader, gif: DecodedGif, globalPalette: Uint8Array, p
         transparent,
         disposal: control?.disposal ?? 0,
         localPalette,
+        palette,
         picture:  Uint8Array.from(picture),
     };
 }
@@ -223,7 +264,7 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
     reader.take(2); // background colour index, pixel aspect ratio
     const paletteSize = (packed & 0x80) === 0 ? 0 : 2 << (packed & 0x07);
     const palette = reader.take(paletteSize * 3);
-    const gif: DecodedGif = { version, width, height, paletteSize, loopCount: undefined, frames: [] };
+    const gif: DecodedGif = { version, width, height, paletteSize, palette, loopCount: undefined, frames: [] };
     const picture = new Uint8Array(width * height * 3);
     let control: Control | undefined;
     for(let block = reader.byte(); block !== 0x3B; block = reader.byte()) {

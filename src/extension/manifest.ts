@@ -274,7 +274,10 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             //   - `gif-worker.js`, the `gif_creator` `export` encoder's
             //     Worker (`capture/gif-encoder.ts`). The encoder's
             //     WebAssembly module is embedded in it, so no `.wasm` file
-            //     ships or is listed.
+            //     ships or is listed;
+            //   - `tick-worker.js`, the `gif_creator` recording's capture
+            //     pacer (`capture/tick-timer.ts`): it posts a message each
+            //     interval, which wakes the page on time.
             // The scripts load from the extension's own origin, which the
             // extension-page CSP below (`script-src 'self'`, which
             // `worker-src` falls back to) permits. Listed against
@@ -284,7 +287,7 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // so exposing the URLs does not widen the page-world attack
             // surface (a page that fetches a script gets public bytes).
             {
-                resources: ['regex-worker.js', 'gif-worker.js'],
+                resources: ['regex-worker.js', 'gif-worker.js', 'tick-worker.js'],
                 matches:   ['<all_urls>'],
             },
         ],

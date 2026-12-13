@@ -286,17 +286,251 @@ output never gets packaged into the `.appex`.
 ## GIF encoder (Rust → WebAssembly)
 
 A `gif_creator` recording is encoded while it is captured, by a Rust crate
-compiled to WebAssembly (`wasm/gif-encoder/`: `gif` + `color_quant`, plain
-`extern "C"` over linear memory, no wasm-bindgen; `src/lib.rs` is the
+compiled to WebAssembly (`wasm/gif-encoder/`: `color_quant` + `fdeflate` and
+its `simd-adler32`, the whole shipped dependency tree; `png`, `miniz_oxide`,
+`gif` and `weezl` are dev-dependencies, test references only;
+plain `extern "C"` over linear memory, no wasm-bindgen; `src/lib.rs` is the
 interface, `src/stream.rs` the encoder: a global NeuQuant palette from the
-first frame, a local palette for a changed frame it fits worse than
-`LOCAL_PALETTE_MSE` (exactly the changed pixels' colours when they are at most
-255, else NeuQuant over a stratified sample whose offset varies per stratum),
-changed-rectangle sub-frames with unchanged pixels transparent, frames timed
+first frame; for a changed frame, the changed pixels mapped once, a bit per
+pixel (`src/changes.rs`), and the rule over six palettes, tried in the order
+global, carried, exact, patched, learned, learned-patched: a palette is good
+enough when its mean squared error per channel over every changed pixel (its
+true error) is at most `LOCAL_PALETTE_MSE` and it leaves at most `FAR_PIXELS`
+(16) changed pixels far, a squared RGB error above `FAR_ERROR` (3 × 64²) from
+their colour (`src/patch.rs`; measured before the far test, the most such
+pixels in a frame the mean rule accepted: 7 on a wiki page, 1 on a scrolled
+photo, 0 on video and text; and 1,598 in a real scroll's frame written in a
+carried palette that lacked a colour scrolled into view); the carried palette
+is the last local palette a frame was written in (its cells and cache kept
+warm, so a scroll learns once and is written in it frame after frame); the
+exact palette is the changed pixels' colours when they are at most 255 (no
+error, so always good enough); the patched palette is the global or the
+carried palette (of those not good enough whose pixels that are not far have
+a summed squared error within the mean rule's limit for all the changed
+pixels and whose far pixels fall in at most `FAR_GROUPS` (64) cells, the one
+of least true error) with each group of its far pixels by cell, in order of
+cost, given its mean colour in a free entry or in the entry the cheapest Ward
+merge frees (`n` the changed pixels each entry serves: at first those it is
+the nearest colour of, counted exactly in the frame, the survey pass also
+counting how many of each group's pixels each entry is the nearest colour of;
+a group's far pixels then leave those entries for the colour that takes them,
+the entry it is given or the colour added that serves a group skipped, and a
+merged entry serves the pixels of both, Ward's convention, not a match again;
+an entry that serves no pixel frees for nothing) while it pays, a group a
+colour already added serves skipped, and more than `MAX_PATCHES`
+(16) colours to add left to the learned palette; its cache and cells are
+copies of its base's with every answer a changed entry could alter found
+again (`Palette::patched`, `Cells::patched`); the learned palette is NeuQuant
+over a stratified sample of the changed pixels whose offsets follow the
+golden-ratio progression (`spread_offset`: measured, a palette 2–3 % closer
+and matched 30 % faster than from hashed offsets), and the learned-patched one
+is it patched the same way (a sample can miss a small feature). An exact,
+patched or learned palette becomes the carried palette only once a frame
+written in it is taken (a refused or folded frame changes nothing), so patches
+build on each other and the mean rule bounds what merges blur (a 40-frame
+drift test). A frame in any but the global palette carries it as its local
+colour table (unused entries repeat its first colour, so every entry is one of
+its colours). A stratified sample of at most `DECISION_SAMPLES` (16,384)
+changed pixels (one per stratum, at an offset that is SplitMix64's hash of the
+stratum's number) only predicts which palette to try first (the global or the
+carried one if good enough on the sample, else the exact one, else the one a
+patch looks able to fix, else the learned one if good enough there, else the
+least there); the pass that writes each pixel also tallies the true error and
+counts the far pixels (each cache entry keeps its colour's error, from the
+cells' own score: one compare more a pixel, counted in locals; a call in the
+loop for the rare far pixel measured 2.5 ms a frame on a scrolled photo), and
+a patch's base has its far pixels grouped by cell and its entries' pixels
+counted in one survey pass of its own; when the palette tried is not
+good enough, each other one in the order is tried (the exact one and a
+patched one matched at once; any other with its tally summed only until it
+shows it is not good enough, no better than the best so far and not
+patchable, `error_past`, which notes the cells its far pixels fall in, a bit
+each, to see when they are too scattered to patch), one good enough or of
+less true error is matched (a
+tie keeps the one matched), one good enough is written at once, and when none
+is the one of least true error is written. The guarantee: a later frame is
+written in a good-enough palette whenever one of the six (those there are for
+it) is, else in the one of least true error; so it meets the mean rule with
+at most 16 pixels farther than 111 from their colour unless no palette tried
+can, and a change of at most 255 colours is written exactly unless the global
+or the carried palette is good enough already (the oracle test,
+`src/stream/tests/decision.rs`, runs the six-palette rule by brute force over
+generated sequences and asserts every way through it;
+`src/stream/tests/patching.rs` holds the reviewed reproductions, a red column
+one pixel wide at 1920 × 1080, the patched palette's answers against brute
+force and the drift). `enc_carried_palettes` and `enc_patched_palettes` count
+the frames written in the carried and in a patched palette
+(`enc_local_palettes` all those with a table of their own), and the
+finished-recording log line shows how many were carried, patched and newly
+made. Each pixel is
+written as the palette's colour of least squared RGB error, the lowest index
+among equals (each palette's colour cache, then its cells, `src/cells.rs`: 32 × 32
+× 32 cells, each filled on first use with the colours that can be the nearest
+somewhere in it by an exact per-axis test, at most 8, scored at once, else
+`src/nearest.rs`'s search); changed-rectangle sub-frames with unchanged
+pixels transparent; the colour the GIF shows at every pixel kept, and when
+more than `SHOWN_SHARE` (a fifth) of the sample would be written as the colour
+already shown there, every such pixel written transparent too (colours
+compared, never indices, so across any palette change the picture is the
+same), the rectangle shrunk to the rest, and a frame left empty folded
+(not counted in `enc_folded`); the GIF's blocks written by `src/blocks.rs`
+(byte for byte as the `gif` crate writes them) and its image data by
+`src/lzw.rs` (greedy LZW with a hash table, written as `weezl` writes it
+except that every entry it adds can be matched, and runs of one index followed
+without the hash table, the run's end found 16 indices at a time); frames timed
 by capture time with identical ones folded into the previous delay, a pending
 last frame, a refused frame, fold or finish (`ERR_FULL`) past the GIF's size
-limit, and a non-destructive `enc_finish(end_cs)` that also reports the
-finished GIF's playing time, the sum of its delays, `enc_output_cs`).
+limit, measured on the frame encoded whole and changing nothing, and a
+non-destructive `enc_finish(end_cs)` that also reports the finished GIF's
+playing time, the sum of its delays, `enc_output_cs`). Memory, encode side:
+the frame before (RGBA), the colour shown at each pixel (4 bytes a pixel:
+10 MB at 2056 × 1238), the global palette's cells for the whole recording
+(1 MiB of colours and 64 KiB of states, filled as pixels fall in them), the
+carried palette's the same (never let go for memory, so a GIF made under a
+memory ceiling stays the GIF made without one, byte for byte), a new
+palette's cells and up to two patched palettes' (copies of their base's) while
+its frame is encoded, a patch's survey (64 KiB: per far group, the pixels each
+entry serves) while it is made, the change map (a bit a pixel), a
+frame's indices (a byte a pixel; two sets while two palettes are matched) and
+its LZW data, and the LZW tables (32 KiB, and up to 8 KiB of run codes an
+index). Every buffer whose size follows the frame, the capture or
+the GIF is had fallibly (`src/memory.rs`: `try_reserve`, then a 256 KiB
+cushion still had, which the small fixed allocations made without a check
+come out of; each call checks the cushion first), the capture pass's required
+buffers before its optional kept rows; a refusal changes nothing, and the
+session then lets the kept rows go for the rest of the GIF
+(`RowStore::release`) and tries the call once more, else returns `ERR_MEMORY`
+(9; `gif-wasm.ts` names it, and the recording fails with `internal_error`).
+The module never traps on memory: `tests/unit/capture/gif-memory.test.ts`
+caps its memory (`tests/helpers/wasm-memory-cap.ts` rewrites the memory
+section's limits) from what it starts with to 48 MiB and checks every call
+succeeds, byte for byte as with no cap, or returns a status; host tests
+refuse every check in turn (`memory::fail_after`). `src/capture.rs` is
+the capture pass (`enc_png_ptr` / `enc_add_png(len, scale, at_cs)`), which
+reads the PNG itself, no PNG library: `src/png_file.rs` first walks the chunk
+headers (no chunk's data read but the `IHDR`'s) and refuses by presence: the
+list must be whole (`IHDR` first, of 13 bytes and valid, every length inside
+the bytes, consecutive `IDAT`s, at most one `PLTE`, before them, of 1–256
+3-byte entries, a zero-length `IEND` last with nothing after it), with no
+`iCCP`, `cICP`, `tRNS`, `acTL` / `fcTL` / `fdAT`, `gAMA` or `cHRM` without
+`sRGB`, or unknown critical chunk (ancillary ones such as the `eXIf` Safari's
+captures carry are judged by type alone, never read); then it feeds the
+`IDAT`s' data to `fdeflate`'s inflater (the one library step; CRCs and
+Adler-32 not verified), which writes into a 256 KiB window that slides keeping
+the 32 KiB a back-reference reaches (never less: `fdeflate` resumes a cut-off
+copy unchecked and panics) and is never given room past the image's last
+byte, and hands out each row where it was inflated. Rows unchanged since the
+capture before are skipped (`RowStore` in `src/capture.rs`): every row of the
+last capture is kept as stored (filter type byte first; 40.7 MB for a 4112 ×
+2476 RGBA capture, made room for at the first capture and again only when the
+capture's size or pixel format changes), each new row is compared with its
+kept one (`rows::keep`, stopping at the first difference) and kept in its
+place, and a row stored byte for byte as before is proven unchanged when its
+filter type does not read the row above (None, Sub), it is the first row, or
+the row above was proven unchanged: induction from the first row, never a
+comparison of pixels. A GIF row whose `k` input rows are all proven is the
+frame before's: not averaged or diffed (its input rows are unfiltered only if
+a later row that is not proven reads them), and copied from the frame before
+only where the changed rectangle covers it. The kept rows stop
+describing a frame when a capture is refused once its header was taken, and
+(`RowStore::forget`) when the encoder refuses the frame or is given pixels
+decoded elsewhere; the capture after that, the first and one of another size
+or format are compared with nothing; when memory for the kept rows cannot be
+had, rows are unfiltered straight from the window and nothing is skipped. A
+capture the encoder folds because it changes no colour the GIF shows (every
+changed pixel written transparent) still becomes the frame before, so its kept
+rows stay trusted (`a_capture_the_gif_cannot_show_still_leaves_its_rows_trusted`).
+Any other GIF row:
+`src/unfilter.rs` unfilters its rows, from the kept rows (this capture's by
+then), into one of `max(k, 2)` row buffers, first unfiltering the skipped rows
+above when the band's first row reads the row above: back to the nearest that
+does not read the row above, or to the row after the last one unfiltered,
+which its buffer still holds (no row is unfiltered twice, so a capture never
+takes more unfiltering than with nothing kept; every None/Up layout of six
+rows with two edited is tested); each GIF pixel is the mean of its `k × k`
+block read straight from those buffers (`k` 1–3, rounded half up), which also
+tells whether every pixel under the row is opaque (from the box's own loads in
+the SIMD 1× and 2× kernels; the 3× band and the odd last output pixel of a 2×
+row take the scalar box, then the scalar opacity check; when one is not, those
+rows are put over black and averaged again), and each finished row is compared
+with the frame before (`GifStream::add_compared_frame`). The tests
+(`src/capture/skip_tests.rs`, and the capture-pass TS test through the SIMD
+module) check that the GIF, every status and the frame before are the same
+with rows kept or not, for every sequence they build; each rule that stops the
+kept rows describing a frame, the induction, the walk back and the copy from
+the frame before has a test whose captures come out wrong without it.
+`enc_unchanged_rows` counts the GIF rows
+skipped in the frames the encoder took (a capture it refuses adds none); the
+stop log line reports it so. A PNG it does not take (not 8-bit
+RGB/RGBA, interlaced, a chunk above, not exactly `k` × the GIF's size,
+damaged, cut short) is refused with an `ERR_PNG_*` status and changes nothing
+in the GIF. No output is produced beyond the last
+row and the stream need not finish (surplus rows or zlib output are not
+inflated; bytes after the zlib stream and damaged checksums are not checked);
+a malformed block that the inflater examines while filling the last row's
+output, which depends on where the `IDAT` boundaries fall, can still refuse
+the capture. Tested against the `png` crate's decoding (a dev-dependency, the
+reference in `src/capture/png_tests.rs`, with `miniz_oxide` checking the
+deflate streams the tests build by hand): for every PNG those tests build
+(every filter, width and scale, chunk lists, windows that slide with a row in
+progress or a copy from 32 KiB back in flight, every single-byte damage of a
+capture) the pixels and refusals are the crate's, but for these, each tested:
+rows over 64 MiB (the crate's memory limit: damaged) are not the GIF's size
+for 8-bit RGB/RGBA and a format not taken for any other; an ancillary chunk
+over 64 MiB (the crate's limit) is taken; a `PLTE` of 3–768 bytes that is not
+whole 3-byte entries, one after the image data, or a second one there (the
+crate takes them) is damaged. `enc_png_ptr`
+makes no room (null) past `MAX_PNG_BYTES`, 100,000,000 (the capture queue's
+`MAX_QUEUED_CAPTURE_BYTES`; the capture-pass test checks the module against
+it), or when memory cannot grow even with the kept rows let go; the wrapper
+turns that into a refusal of the capture pass, not a failure.
+
+- **SIMD.** `src/rows.rs` (RGB → RGBA, the opacity check, the 2 × 2 box
+  average with the opacity check from its loads, its odd last output pixel
+  and the 3 × 3 box scalar, the row diff),
+  `src/unfilter.rs` (Up 16 bytes at a time; Sub for RGBA a prefix sum over
+  four pixels; Average and Paeth a pixel at a time, Paeth's every test of the
+  pixel to the left a compare with a bound worked out beforehand from the
+  pixels above, so the chain through the row is four operations deep; four
+  RGBA pixels whose row above is flat, `b = c`, are a Sub prefix sum, as
+  Paeth predicts the left pixel there: 79 % of a text page's Paeth blocks,
+  39 % of a photo's), `src/nearest.rs` (four palette colours per
+  `i32x4.dot_i16x8_s` pair, over green-sorted blocks pruned by green
+  distance), `src/cells.rs` (a cell's four `[r, g, b, index]` places per
+  `i32x4.dot_i16x8_s` pair of absolute differences), `src/changes.rs` (four
+  pixels per `i32x4.eq` bitmask) and `src/lzw.rs` (a run's end, 16 indices
+  per `u8x16.eq` bitmask) use `core::arch::wasm32` under `target_feature =
+  "simd128"`; each has a scalar twin, which is what the host's `cargo test`
+  runs (and the SIMD kernels' tail). The SIMD paths are checked in the TS
+  tests against results computed there from the definitions
+  (`tests/unit/capture/gif-capture-pass.test.ts`, PNGs from
+  `tests/helpers/png.ts`; Paeth over every left, above and above-left value
+  of a spread of 24 bytes; `tests/unit/capture/gif-encode-exact.test.ts`,
+  every pixel of the decoded frames against its palette's nearest colour;
+  `tests/unit/capture/gif-pipeline-exact.test.ts`, the two together from
+  capture PNGs: every frame's picture against the box average's nearest
+  colours, and the same GIF with rows kept or not).
+  Measured, not adopted (in bun's JavaScriptCore,
+  on 4112 × 2476 captures encoded by ImageIO): a shortcut for one-colour
+  blocks in the box average (0.3–0.5 ms a frame slower, at 83 % of a text
+  page's blocks), unfiltering two Paeth rows side by side (1–2 ms slower),
+  copying long back-references with `memory.copy` in the inflater (no
+  faster: inflating is bound by decoding symbols, not by copying), inflater
+  windows of 64 KiB to 1 MiB (alike from 128 KiB; 64 KiB 1 ms slower),
+  `opt-level` 2 or `"s"` and thin LTO (each slower than the crate's profile),
+  a base64 decoder in WebAssembly (the engine's own
+  `Uint8Array.fromBase64` decodes a 2.9 MB capture in 0.45 ms), keeping the
+  last capture's unfiltered rows too, so that no skipped row is unfiltered
+  again (40.7 MB more, and a fully changed frame 1 ms slower than with the
+  stored rows alone: writing them is the cost), and resuming the inflater
+  after the deflate blocks a capture's compressed data shares with the
+  capture before (exact, and on text pages it would save the inflating of
+  the rows above an edit: 7 % of a frame's for an edit at the top, 88 % at
+  the bottom, none for a scroll; but `fdeflate` neither reports block
+  boundaries nor resumes at one, so it needs a patched inflater). Bulk memory,
+  sign extension and non-trapping float-to-int need no flag: they are among
+  the pinned toolchain's default features for the target (`rustc --print cfg
+  --target wasm32-unknown-unknown`).
 
 - **Build.** `tools/build-wasm.ts` runs `cargo build --release --locked
   --target wasm32-unknown-unknown` in the crate (the toolchain and target are
@@ -329,10 +563,13 @@ finished GIF's playing time, the sum of its delays, `enc_output_cs`).
   (`capture/gif-stream.ts`, the ONE pipeline): a capture byte-identical to the
   last one that went to the worker (data URL string equality: length, then
   content; exactly one previous capture's text is kept) is never decoded or
-  queued; any other waits as its PNG `Blob` (its size from the PNG header and
-  the size it is drawn at, `capture/gif-frames.ts`) in a queue bounded by
-  `MAX_QUEUED_CAPTURE_BYTES` (100 MB; a capture that does not fit is skipped
-  and counted as `skippedFrames`), and the worker takes them in capture order,
+  queued; any other waits as its PNG's bytes (`Uint8Array.fromBase64` of the
+  data URL, else, for text it refuses such as a percent-escaped `%3D`, a
+  `fetch` of the data URL, `GifFramesApi.keep`; its size from the PNG header and the size it
+  is drawn at, `capture/gif-frames.ts`) in a queue bounded by
+  `MAX_QUEUED_CAPTURE_BYTES` (100 MB of PNG bytes; a capture that does not fit
+  is skipped and counted as `skippedFrames`), and the worker takes them (their
+  buffer transferred, never copied) in capture order,
   one at a time, through one promise chain that every worker call goes
   through, so a finish comes after every capture offered before it. A frame's
   delay comes from capture times (`atCs` on the recording's clock:
@@ -397,16 +634,34 @@ finished GIF's playing time, the sum of its delays, `enc_output_cs`).
   capture's own size), the viewport is read again only when a capture's pixel
   size changes, and a frame of another size is drawn scaled to fit inside the
   GIF's size and centred over black, so no frame is ever drawn at another
-  size. Each capture is decoded at most ONCE, in the worker:
-  `createImageBitmap(png, { resizeWidth, resizeHeight, resizeQuality: 'high'
-  })` (decode and scale in one native call), one `OffscreenCanvas` read-back,
-  the pixels straight to the encoder (`capture/gif-worker.ts`; the drawing and
-  fit maths are `capture/gif-pixels.ts`, the ONE copy, shared with the page's
-  fallback). The worker's answer to `open` says whether it has the image APIs;
-  if not, the page decodes with the same code and sends pixels. When a
-  recording is finished the background page logs one `console.info` line
-  (captures, decoded, byte-identical, folded, local palettes, skipped, the
-  finished GIF's length, decode path); no result carries it. Each request to
+  size. Each capture is decoded in the worker, decided per capture
+  (`capture/gif-worker.ts`): one that fills the GIF at exactly 1, 2 or
+  3 times its size (`boxScale`, `capture/gif-pixels.ts`) goes to the capture
+  pass (`WasmGifEncoder.addPng`); any other, and one the pass refuses (the
+  reply's `fusedMiss` says why; a refusal part-way, such as a bad filter type
+  in a late row, comes after the pass decoded the rows before it, so that
+  capture is decoded twice), takes `createImageBitmap(png, { resizeWidth,
+  resizeHeight, resizeQuality: 'high' })` (decode and scale in one native
+  call), one `OffscreenCanvas` read-back, the pixels straight to the encoder
+  (the drawing and fit maths are `capture/gif-pixels.ts`, the ONE copy, shared
+  with the page's fallback). The worker's answer to `open` says whether it has
+  the image APIs; if not, the page decodes with the same code and sends pixels
+  (no capture pass). Each `added` reply says who decoded the frame
+  (`decodedBy`: `fused`, `image`, `page`). When a recording is finished the
+  background page logs one `console.info` line (captures, decoded: fused
+  decodes, the GIF rows of them the capture pass skipped as unchanged, and
+  fallback decodes, and the capture pass's refusals with the
+  first reason, a refusal whose fallback decode then failed the recording
+  included, from the `error` reply's `fusedMiss`; byte-identical, folded, local palettes (how many carried
+  from an earlier frame, patched with the colours they lacked, newly made for their frame), skipped, the finished
+  GIF's length, decode path; then where the ticks came from, the tick worker or
+  the page's own timer with its fallback category (`ticks from the page's own
+  timer (fallback: worker-silent)`), and three plain counters on the
+  `Recording`, ticks fired, ticks that started a capture and ticks passed
+  over); no result carries it. The line is a diagnostic and changes nothing:
+  the timer is cleared before its source is read, a source report that throws
+  is no source, and a log sink that throws is ignored, so neither changes a
+  stop's result, its cleanup or a later `export`. Each request to
   the worker waits at most `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request
   never per recording) on an injected `startTimeout` (tests advance it by
   hand); a silent or failed worker — also one that fails with no request in
@@ -418,18 +673,83 @@ finished GIF's playing time, the sum of its delays, `enc_output_cs`).
   not 30 s. A delay past what one GIF frame holds (65,535 hundredths of a
   second) continues in 1 × 1 transparent frames (`stream.rs`; the last never
   under `MIN_DELAY_CS`, so 65,536 is 65,534 + 2), so no duration is lost.
+- **Capture pacing (tick worker).** A timer on the background page fires about
+  100 ms late in Safari unless another event wakes the page first, so a
+  200 ms `setInterval` ticks about every 300 ms; a message from a Worker wakes
+  the page at once. Each recording's capture ticks (every `CAPTURE_INTERVAL_MS`,
+  200 ms) are therefore posted by a dedicated `tick-worker.js` Worker
+  (`capture/tick-worker.ts`, bundled on its own by `tools/build-extension.ts`,
+  resolved with `runtime.getURL`, listed in `web_accessible_resources`, run as
+  a real Worker by the build smoke test), and the page starts a capture on
+  each message: `captureTick` is the same code as for any timer, so one
+  capture at a time, a tick during an outstanding capture passed over, the
+  caps and the stop are unchanged. The page posts `{ start: intervalMs }` (the
+  worker ignores a `start` whose interval is not a finite number of at least
+  1 ms); the worker posts `{ tick: n }` at the deadlines `origin + n ×
+  interval` on its own `performance.now()`. After each post it reads the clock
+  once more, and that reading both picks the next deadline (the first the
+  clock has not reached) and sets the `setTimeout` delay to it, so a late tick
+  or a stalled post shifts nothing after it, there is no drift, and a deadline
+  already reached when the worker arms is skipped, never posted late. There is
+  no minimum spacing: a tick posted late is followed by the next deadline on
+  time, so two ticks can be closer than one interval. The seam is unchanged:
+  the recorder only uses the injected `GifTimerApi.setInterval` /
+  `clearInterval`, and production's pair is `buildTickTimers`
+  (`capture/tick-timer.ts`): `setInterval` starts a worker of its own (one per
+  recording), `clearInterval` terminates it, and a tick that arrives after is
+  ignored. The page takes a message as a tick (callback and watchdog re-arm)
+  only when its `tick` is a positive safe integer greater than the last one it
+  took. Each `Recording` owns its timer as a `CaptureTimer`: the clearer and
+  the source report are bound, when the timer starts, to the `GifTimerApi`
+  that started it, so every path that ends a recording (stop, an auto-stop at
+  a cap, a failure, `clear`, the tab's drop, `resetGifStateForTesting`, any of
+  them through another handler with another timer API) clears it through its
+  own source (`clearTimer`), and no worker outlives its recording; a start
+  that fails before its timer starts has started no worker. The tick worker is
+  never required: a page with no `runtime.getURL` or `Worker`, a constructor or
+  `postMessage` that throws, an `error` / `messageerror` event from the worker
+  (before or during the recording), or a worker whose ticks are not delivered
+  to the page for `WORKER_SILENCE_INTERVALS` (5 intervals, 1 s at 200 ms) after
+  its start or its last tick and then for one interval of grace, makes the
+  same timer go on from the page's own `setInterval`, from that moment, with
+  the same callback. The watchdog is a `setTimeout` on the injected `TickHost`
+  (the page's own, started with the worker, re-armed by every tick, cleared on
+  stop and on fallback, and a stale one does nothing). It acts on ticks not
+  delivered to the page, so it cannot tell a silent worker from a page that
+  could not run: when the page resumes, its watchdog's timer and the worker's
+  queued tick messages wait together in no promised order, so the bound only
+  starts the grace period, in which any tick delivered re-arms the full wait,
+  and only a grace period with no tick falls back. The bound is more than three
+  times the longest healthy gap seen (about 300 ms: the page's timer and the
+  worker's ticks each run up to about 100 ms late). The reason is a category
+  (`TickFallbackReason`: `unavailable`, `worker-start-failed`, `worker-error`,
+  `worker-messageerror`, `worker-silent`), never an error's text; after the
+  fallback a late worker message is ignored and the worker is terminated, and a
+  recording never fails because of the tick worker. `GifTimerApi.tickSource`
+  reports whether the page's own timer took over and why; `clearTimer` keeps
+  it on the `Recording` for the finished-recording line. Worker plumbing the GIF encoder shares
+  (`runtime.getURL` called as a method of `runtime`, the `Worker` constructor)
+  is `capture/worker-host.ts`.
 - **CSP rule.** The manifest's `content_security_policy.extension_pages` is
   exactly `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`: without
   `'wasm-unsafe-eval'` Safari refuses every way of compiling a module.
   Nothing looser (no `'unsafe-eval'`, no remote source); the build manifest
   test pins it.
-- **Tests.** `cargo test` covers the encoder core; the TS tests load the
-  module the build produces (`tests/helpers/gif-wasm.ts` runs the same cargo
-  step, a no-op when current) and decode its output with the in-test parser
-  `tests/helpers/gif-decode.ts`; `tests/helpers/gif-worker-fake.ts` runs the
-  real worker body in-process; the build smoke test runs the shipped
-  `gif-worker.js` in a real Worker. Running the build or tests needs the Rust
-  toolchain.
+- **Tests.** `cargo test` covers the encoder core and the capture pass
+  (scalar kernels; every cut-short PNG and every incomplete chunk list must
+  be refused, damaged PNGs never panic; the LZW encoder's bytes against a
+  textbook encoder written in the test and against `weezl`'s where `weezl`
+  matches every entry it adds, its run path against its plain loop, decoded
+  by `weezl`; the blocks against the `gif` crate's; the cells, and a patched
+  palette's cells and cache, against brute force; the colours kept as shown
+  against the decoded GIF);
+  the TS tests load the module the build produces (`tests/helpers/gif-wasm.ts`
+  runs the same cargo step, a no-op when current) and decode its output with
+  the in-test parser `tests/helpers/gif-decode.ts`; the capture pass's SIMD
+  kernels are checked there against references computed in the test;
+  `tests/helpers/gif-worker-fake.ts` runs the real worker body in-process; the
+  build smoke test runs the shipped `gif-worker.js` in a real Worker. Running
+  the build or tests needs the Rust toolchain.
 
 ## Build & run quickstart
 
@@ -613,10 +933,21 @@ sandboxed-TCC permission model are documented in
   byte-identical shortcut, the bounded queue, the one chain of worker calls,
   full and failed endings) in `gif-stream.ts`; frame sizes and the page's
   fallback decode in `gif-frames.ts`; the Worker client in `gif-encoder.ts`,
-  the Worker in `gif-worker.ts`, the module glue in `gif-wasm.ts`; the encoder
-  (palettes, pending frame, size limit, finish) in
-  `wasm/gif-encoder/src/stream.rs`; the build step in `tools/build-wasm.ts`.
-  See "GIF encoder (Rust → WebAssembly)".
+  the Worker (which decoder takes a capture) in `gif-worker.ts`, the module
+  glue in `gif-wasm.ts`, the capture pacing (the tick
+  Worker and the page's timer pair over it) in `tick-worker.ts` and
+  `tick-timer.ts`; the encoder (palettes, pending frame, size limit,
+  finish) in `wasm/gif-encoder/src/stream.rs`, the far pixels and the patch
+  (groups by cell, Ward merges) in `patch.rs`, the capture pass (bands of
+  rows, box average, row diff) in `capture.rs`, its PNG reading (chunk list,
+  header, inflating into rows) in `png_file.rs` and unfiltering in
+  `unfilter.rs` (checked against the `png` crate in `capture/png_tests.rs`),
+  its other SIMD kernels in `rows.rs`, the nearest-colour search in
+  `nearest.rs` behind the cells of `cells.rs`, the changed-pixel map in
+  `changes.rs`, the LZW encoder in `lzw.rs`, the GIF's blocks in `blocks.rs`,
+  fallible allocation and the cushion in `memory.rs`;
+  the build step in
+  `tools/build-wasm.ts`. See "GIF encoder (Rust → WebAssembly)".
 - **Storage persistence** — `src/extension/background/storage.ts`
   (`BackgroundStorage`, `DebouncedFlusher`, key constants) and
   `src/extension/background/hydrate.ts` (`hydrateBackgroundState`).

@@ -4,6 +4,7 @@ import { PAGE_WORLD_FN_STUB_SENTINEL } from '../../src/extension/background/page
 import { assertBundleClosed } from '../../tools/inline-injected-helpers';
 import { decodeGif } from '../helpers/gif-decode';
 import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../helpers/gif-wasm';
+import { encodePng } from '../helpers/png';
 
 /**
  * End-to-end smoke test for the P7 build pipeline.
@@ -24,6 +25,9 @@ import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../helpers
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../..');
 const RESOURCES_DIR = path.resolve(REPO_ROOT, 'app/Extension/Resources');
+
+/** How long the real-Worker check of `tick-worker.js` waits for its ticks before it fails: under the runner's 5 s per-test timeout. */
+const TICK_WORKER_BOUND_MS = 2000;
 
 const REQUIRED_FILES = [
     'manifest.json',
@@ -399,7 +403,7 @@ describe('build pipeline smoke', () => {
                 resolved.add(match[1]!);
             }
         }
-        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-worker.js', 'page-world.js', 'regex-worker.js']);
+        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-worker.js', 'page-world.js', 'regex-worker.js', 'tick-worker.js']);
 
         const parsed = JSON.parse(await Bun.file(path.resolve(RESOURCES_DIR, 'manifest.json')).text()) as ManifestShape;
         const allWarResources = new Set(parsed.web_accessible_resources.flatMap(w => w.resources));
@@ -440,10 +444,49 @@ describe('build pipeline smoke', () => {
     });
 
     /**
+     * The SHIPPED `tick-worker.js` as a real dedicated Worker, started the way
+     * the background page starts a recording's pacer: `{ start }` in, one
+     * `{ tick }` message per deadline out, the deadline numbers rising. A
+     * worker that never ticks fails the test within its own bound (well inside
+     * the runner's per-test timeout), and the worker is terminated either way.
+     */
+    it('runs the built tick-worker.js in a real Worker and gets its ticks', async () => {
+        const worker = new Worker(path.resolve(RESOURCES_DIR, 'tick-worker.js'));
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const ticks = await new Promise<unknown[]>((resolve, reject) => {
+                const got: unknown[] = [];
+                // A hang guard only: three ticks at 5 ms come in a few tens of ms.
+                // eslint-disable-next-line no-restricted-syntax -- a real Worker runs on real time, which no fake clock drives: this only bounds a worker that never ticks
+                bound = setTimeout(() => {
+                    reject(new Error(`tick-worker.js sent ${got.length.toString()} of 3 ticks within ${TICK_WORKER_BOUND_MS.toString()} ms`));
+                }, TICK_WORKER_BOUND_MS);
+                worker.addEventListener('message', (ev: MessageEvent) => {
+                    got.push(ev.data);
+                    if(got.length === 3) {
+                        resolve(got);
+                    }
+                });
+                worker.addEventListener('error', (ev: ErrorEvent) => {
+                    reject(new Error(`tick-worker.js errored: ${ev.message}`));
+                });
+                worker.postMessage({ start: 5 });
+            });
+            const numbers = ticks.map(tick => (tick as { tick: number }).tick);
+            expect(numbers.every(n => Number.isInteger(n) && n >= 1)).toBe(true);
+            expect(numbers).toEqual(numbers.toSorted((a, b) => a - b));
+            expect(new Set(numbers).size).toBe(3);
+        } finally {
+            clearTimeout(bound);
+            worker.terminate();
+        }
+    });
+
+    /**
      * The SHIPPED `gif-worker.js` as a real dedicated Worker, with the module
      * embedded in it, driven the way the background page drives a recording:
-     * open, start, two frames as they are captured, finish; the reply is a GIF
-     * of those frames.
+     * open, start, frames as they are captured (pixels, and a capture's PNG
+     * for the capture pass), finish; the reply is a GIF of those frames.
      */
     it('runs the built gif-worker.js in a real Worker, with its embedded encoder module, and gets a GIF back', async () => {
         const worker = new Worker(path.resolve(RESOURCES_DIR, 'gif-worker.js'));
@@ -467,13 +510,21 @@ describe('build pipeline smoke', () => {
             worker.postMessage({ type: 'start', width: 40, height: 30 });
             worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 0).buffer, atCs: 0 });
             worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 1).buffer, atCs: 20 });
-            worker.postMessage({ type: 'finish', endCs: 50 });
+            // A capture at twice the GIF's size, its PNG's buffer transferred: the module's capture pass takes it.
+            const png = encodePng(pageFrame(80, 60, 2), 80, 60);
+            const image = { png, size: { width: 80, height: 60 }, fit: { width: 40, height: 30 } };
+            worker.postMessage({ type: 'frameImage', image, atCs: 40 }, [png.buffer]);
+            worker.postMessage({ type: 'finish', endCs: 60 });
             const gif = decodeGif(new Uint8Array(await done));
             // Bun's Worker has no image APIs, so the worker says the page must decode.
             expect(replies.slice(0, 2)).toEqual([{ type: 'opened', decode: { available: false, missing: 'createImageBitmap' } }, { type: 'ok' }]);
-            expect(replies.slice(2, 4)).toMatchObject([{ type: 'added', fits: true }, { type: 'added', fits: true }]);
+            expect(replies.slice(2, 5)).toMatchObject([
+                { type: 'added', fits: true, decodedBy: 'page' },
+                { type: 'added', fits: true, decodedBy: 'page' },
+                { type: 'added', fits: true, decodedBy: 'fused' },
+            ]);
             expect([gif.width, gif.height]).toEqual([40, 30]);
-            expect(gif.frames.map(f => f.delayCs)).toEqual([20, 30]);
+            expect(gif.frames.map(f => f.delayCs)).toEqual([20, 20, 20]);
         } finally {
             worker.terminate();
         }

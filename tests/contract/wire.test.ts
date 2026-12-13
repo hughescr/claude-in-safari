@@ -346,7 +346,11 @@ function contractGifEncoder(opts: ContractGifEncoderOptions = {}): GifEncoderApi
                 given += 1;
                 const n = given;
                 await opts.hold;
-                return { fits: opts.fullFrom === undefined || n < opts.fullFrom, stats: { gifBytes: gif.length, folded: 0, localPalettes: 0 } };
+                return {
+                    fits:      opts.fullFrom === undefined || n < opts.fullFrom,
+                    stats:     { gifBytes: gif.length, folded: 0, localPalettes: 0, carriedPalettes: 0, patchedPalettes: 0, unchangedRows: 0 },
+                    decodedBy: 'fused',
+                };
             };
             return Promise.resolve({
                 decodesImages: true,
@@ -1113,7 +1117,7 @@ describe('wire-protocol contract', () => {
             examples: { name: string, request: ToolRequest, responseOk?: ToolResponseOk }[]
         };
         const frames: GifFramesApi = {
-            keep:   () => Promise.resolve(new Blob([])),
+            keep:   () => Promise.resolve(new Uint8Array(0)),
             decode: () => Promise.resolve(new Uint8Array(4)),
         };
         // A capture whose PNG header says 1 × 1 (all the recorder reads of it), tagged `n`.

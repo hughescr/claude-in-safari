@@ -6,8 +6,10 @@
  *
  * {@link loadWasmGifModule} compiles and instantiates the module from its
  * bytes; {@link WasmGifModule.start} starts the recording's GIF. Each frame is
- * copied into the module's input buffer with its capture time as the
- * recording goes on; {@link WasmGifEncoder.finish} copies out the GIF as it
+ * copied into the module with its capture time as the recording goes on:
+ * either a capture's PNG, which the module's capture pass decodes, scales and
+ * compares with the frame before in one pass ({@link WasmGifEncoder.addPng}),
+ * or RGBA pixels ({@link WasmGifEncoder.addFrame}); {@link WasmGifEncoder.finish} copies out the GIF as it
  * would end at a given time, with how long it plays, and frames may follow. One instance encodes one
  * GIF. The module's memory may grow during any call, so a view of it is taken
  * afresh for every copy, after the last call into the module.
@@ -34,11 +36,17 @@ export interface GifStartOptions {
 /** How the GIF has grown, after a frame. */
 export interface GifEncoderStats {
     /** The GIF's size if it ended just after the last frame. */
-    gifBytes:      number
+    gifBytes:        number
     /** Frames identical to the frame before, folded into its delay. */
-    folded:        number
+    folded:          number
     /** Frames written with a colour table of their own. */
-    localPalettes: number
+    localPalettes:   number
+    /** Of those, the frames written in the carried palette (the last local palette a frame was written in). */
+    carriedPalettes: number
+    /** Of those, the frames written in a palette patched for them (the global, the carried or a learned palette with the colours it lacked put in); the rest were written in a new palette made for them. */
+    patchedPalettes: number
+    /** GIF rows of the frames the encoder took (not one it refused) that the capture pass skipped as unchanged since the capture before (not decoded again). */
+    unchangedRows:   number
 }
 
 /** A finished GIF: its bytes and how long it plays (the sum of its delays, hundredths of a second). */
@@ -47,25 +55,42 @@ export interface FinishedGifBytes {
     durationCs: number
 }
 
+/**
+ * What became of a capture's PNG ({@link WasmGifEncoder.addPng}): added (`fits`
+ * false: refused for the GIF's size limit, as for pixels), or refused by the
+ * capture pass, which changed nothing (`reason` says why), so it is decoded
+ * another way.
+ */
+export type PngFrameOutcome
+    = | { added: true, fits: boolean }
+      | { added: false, reason: string };
+
 /** The module's exports (`wasm/gif-encoder/src/lib.rs`). */
 interface GifEncoderExports {
-    memory:             WebAssembly.Memory
-    enc_new:            (width: number, height: number, speed: number, maxBytes: number) => number
-    enc_input_ptr:      () => number
-    enc_add_frame:      (atCs: number) => number
-    enc_finish:         (endCs: number) => number
-    enc_output_ptr:     () => number
-    enc_output_len:     () => number
-    enc_output_cs:      () => number
-    enc_gif_len:        () => number
-    enc_folded:         () => number
-    enc_local_palettes: () => number
+    memory:               WebAssembly.Memory
+    enc_new:              (width: number, height: number, speed: number, maxBytes: number) => number
+    enc_input_ptr:        () => number
+    enc_add_frame:        (atCs: number) => number
+    enc_png_ptr:          (length: number) => number
+    enc_add_png:          (length: number, scale: number, atCs: number) => number
+    enc_finish:           (endCs: number) => number
+    enc_output_ptr:       () => number
+    enc_output_len:       () => number
+    enc_output_cs:        () => number
+    enc_gif_len:          () => number
+    enc_folded:           () => number
+    enc_local_palettes:   () => number
+    enc_carried_palettes: () => number
+    enc_patched_palettes: () => number
+    enc_unchanged_rows:   () => number
 }
 
 const EXPORTED_FUNCTIONS = [
     'enc_new',
     'enc_input_ptr',
     'enc_add_frame',
+    'enc_png_ptr',
+    'enc_add_png',
     'enc_finish',
     'enc_output_ptr',
     'enc_output_len',
@@ -73,6 +98,9 @@ const EXPORTED_FUNCTIONS = [
     'enc_gif_len',
     'enc_folded',
     'enc_local_palettes',
+    'enc_carried_palettes',
+    'enc_patched_palettes',
+    'enc_unchanged_rows',
 ] as const;
 
 /** The module's `ERR_FULL`: the frame (or the finish) would take the GIF past its size limit; nothing changed. */
@@ -84,7 +112,25 @@ const STATUS_MEANINGS: ReadonlyMap<number, string> = new Map([
     [2, 'a call came out of order'],
     [3, 'the GIF writer failed'],
     [4, 'no frame was added'],
+    [9, 'memory could not grow to hold what the frame or the GIF needs'],
 ]);
+
+/** The capture pass's refusals (`ERR_PNG_*` in `lib.rs`): the PNG changed nothing. */
+const PNG_REFUSALS: ReadonlyMap<number, string> = new Map([
+    [6, 'the PNG is not 8-bit RGB or RGBA, or is interlaced, colour-managed (an ICC profile, cICP, or gamma or chromaticities without sRGB), has tRNS, is animated or has an unknown critical chunk'],
+    [7, 'the PNG is not exactly the scale times the GIF\'s size'],
+    [8, 'the PNG is damaged or cut short'],
+]);
+
+/**
+ * The most PNG bytes the module makes room for (`MAX_PNG_BYTES` in `lib.rs`):
+ * the capture queue's bound, `MAX_QUEUED_CAPTURE_BYTES` (`gif-stream.ts`); a
+ * test checks the module against it.
+ */
+const MAX_PNG_BYTES = 100_000_000;
+
+/** The capture pass's refusal of a PNG the module made no room for (`enc_png_ptr` null with a GIF open). */
+const NO_ROOM_FOR_PNG = `the PNG is over ${MAX_PNG_BYTES.toLocaleString('en-US')} bytes, or memory could not grow to hold it`;
 
 /** The NeuQuant sampling factor for `options.quality`: the same number, a whole number in 1 … 30. */
 export function speedForQuality(quality: number): number {
@@ -129,12 +175,43 @@ export class WasmGifEncoder {
         return true;
     }
 
+    /**
+     * Add the capture whose PNG is `png`, captured at `atCs`: the module
+     * decodes it, makes each GIF pixel the mean of a `scale × scale` block of
+     * it, and compares it with the frame before, in one pass. A PNG the pass
+     * does not take is refused, changing nothing (see {@link PngFrameOutcome}).
+     */
+    public addPng(png: Uint8Array, scale: number, atCs: number): PngFrameOutcome {
+        const at = this.#exports.enc_png_ptr(png.byteLength);
+        if(at === 0) {
+            if(this.#exports.enc_input_ptr() === 0) {
+                throw new InternalError('gif_creator: the GIF encoder has no open GIF', { tool: 'gif_creator' });
+            }
+            return { added: false, reason: NO_ROOM_FOR_PNG };
+        }
+        // The view comes after the call that made room, which may grow the memory.
+        new Uint8Array(this.#exports.memory.buffer, at, png.byteLength).set(png);
+        const status = this.#exports.enc_add_png(png.byteLength, scale, atCs);
+        const refusal = PNG_REFUSALS.get(status);
+        if(refusal !== undefined) {
+            return { added: false, reason: refusal };
+        }
+        if(status === STATUS_FULL) {
+            return { added: true, fits: false };
+        }
+        checkStatus(status, 'add a frame');
+        return { added: true, fits: true };
+    }
+
     /** How the GIF has grown. */
     public stats(): GifEncoderStats {
         return {
-            gifBytes:      this.#exports.enc_gif_len(),
-            folded:        this.#exports.enc_folded(),
-            localPalettes: this.#exports.enc_local_palettes(),
+            gifBytes:        this.#exports.enc_gif_len(),
+            folded:          this.#exports.enc_folded(),
+            localPalettes:   this.#exports.enc_local_palettes(),
+            carriedPalettes: this.#exports.enc_carried_palettes(),
+            patchedPalettes: this.#exports.enc_patched_palettes(),
+            unchangedRows:   this.#exports.enc_unchanged_rows(),
         };
     }
 

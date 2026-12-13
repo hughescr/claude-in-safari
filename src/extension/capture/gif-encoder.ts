@@ -32,19 +32,27 @@
  *
  * Who decodes a capture is the worker's answer to `open`
  * ({@link GifEncodeSession.decodesImages}); {@link GifEncodeSession.decodePath}
- * says how, for the background page's log.
+ * says how, for the background page's log, and each frame's outcome says who
+ * decoded it ({@link GifFrameOutcome.decodedBy}).
  */
 
 import { InternalError, NotSupportedError } from '../../errors';
 import type { GifFrameImage } from './gif-pixels';
 import type { FinishedGifBytes, GifEncoderStats } from './gif-wasm';
-import type { DecodeSupport, GifWorkerReply, GifWorkerRequest } from './gif-worker';
+import type { DecodeSupport, FrameDecoder, GifWorkerReply, GifWorkerRequest } from './gif-worker';
 import type { PixelSize } from './screenshot-scale';
+import { extensionUrl, workerConstructor } from './worker-host';
 
-/** What the encoder did with one frame: whether it fit under the GIF's size limit (else it was not added), and how the GIF has grown. */
+/**
+ * What the encoder did with one frame: whether it fit under the GIF's size
+ * limit (else it was not added), how the GIF has grown, who decoded it, and,
+ * when the encoder's capture pass refused it, why.
+ */
 export interface GifFrameOutcome {
-    fits:  boolean
-    stats: GifEncoderStats
+    fits:       boolean
+    stats:      GifEncoderStats
+    decodedBy:  FrameDecoder
+    fusedMiss?: string
 }
 
 /** What a recording's encoder needs before its first frame. */
@@ -68,7 +76,12 @@ export interface GifEncodeSession {
     start:                  (size: PixelSize) => Promise<void>
     /** Add a frame of RGBA pixels captured at `atCs` hundredths of a second on the recording's clock. */
     addFrame:               (rgba: Uint8Array, atCs: number) => Promise<GifFrameOutcome>
-    /** Worker decodes: add a capture taken at `atCs`. */
+    /**
+     * Worker decodes: add a capture taken at `atCs`. Its PNG's buffer goes to
+     * the worker without a copy (transferred: `image.png` is empty after) when
+     * the PNG's bytes are the whole buffer, as `GifFramesApi.keep`
+     * (`gif-frames.ts`) gives them; else a copy of them goes.
+     */
     addFrameImage:          (image: GifFrameImage, atCs: number) => Promise<GifFrameOutcome>
     /** The GIF's bytes as they would be if the recording ended at `endCs`, and how long it plays; frames may follow. */
     finish:                 (endCs: number) => Promise<FinishedGifBytes>
@@ -114,13 +127,21 @@ function bundleError(detail: string): NotSupportedError {
     );
 }
 
-/** A failure of the encoder while it was trying to do `phase`, keeping the bare detail for {@link bundleError} during `open`. */
+/**
+ * A failure of the encoder while it was trying to do `phase`, keeping the
+ * bare detail for {@link bundleError} during `open`, and `fusedMiss` when the
+ * capture pass had refused the capture whose decode failed.
+ */
 class EncoderFailure extends InternalError {
-    public readonly detail: string;
+    public readonly detail:     string;
+    public readonly fusedMiss?: string;
 
-    public constructor(phase: string, detail: string) {
+    public constructor(phase: string, detail: string, fusedMiss?: string) {
         super(`gif_creator: the GIF encoder failed while trying to ${phase}: ${detail}`, { tool: 'gif_creator', phase });
         this.detail = detail;
+        if(fusedMiss !== undefined) {
+            this.fusedMiss = fusedMiss;
+        }
     }
 }
 
@@ -138,29 +159,18 @@ class EncoderTimeout extends InternalError {
     }
 }
 
-interface RuntimeLike {
-    getURL: (path: string) => string
-}
-
-/** `runtime` of whichever extension global the page has. */
-function extensionRuntime(): RuntimeLike | undefined {
-    const root = globalThis as { browser?: { runtime?: RuntimeLike }, chrome?: { runtime?: RuntimeLike } };
-    const runtime = root.browser?.runtime ?? root.chrome?.runtime;
-    return typeof runtime?.getURL === 'function' ? runtime : undefined;
-}
-
 /** Production {@link GifWorkerHost}: the background page's globals. */
 const defaultGifWorkerHost: GifWorkerHost = {
     getResourceUrl: (path) => {
-        const runtime = extensionRuntime();
-        if(runtime === undefined) {
+        const url = extensionUrl(path);
+        if(url === undefined) {
             throw bundleError('runtime.getURL is unavailable');
         }
-        return runtime.getURL(path);
+        return url;
     },
     createWorker: (url) => {
-        const WorkerCtor = (globalThis as { Worker?: new (scriptUrl: string) => GifWorkerLike }).Worker;
-        if(typeof WorkerCtor !== 'function') {
+        const WorkerCtor = workerConstructor<GifWorkerLike>();
+        if(WorkerCtor === undefined) {
             throw bundleError('Worker is unavailable');
         }
         return new WorkerCtor(url);
@@ -178,18 +188,20 @@ function describeDecodeSupport(support: DecodeSupport): string {
     if(!support.available) {
         return `the GIF worker has no ${support.missing}, so the background page decodes the captures and sends the worker their pixels`;
     }
-    return support.resize
-        ? 'the GIF worker decodes and scales each capture in one createImageBitmap call'
-        : 'the GIF worker decodes the captures; createImageBitmap ignores resize options there, so it scales them with canvas draws';
+    const browser = support.resize
+        ? 'one createImageBitmap call decodes and scales it'
+        : 'createImageBitmap decodes it and canvas draws scale it (createImageBitmap ignores resize options there)';
+    const fused = 'one that fills the GIF at 1, 2 or 3 times its size in the encoder\'s WebAssembly capture pass';
+    return `the GIF worker decodes the captures: ${fused}, any other (or one the pass refuses) with the browser's decoder, where ${browser}`;
 }
 
-/** The bytes of `rgba` as a buffer of their own, so they can be transferred. */
-function ownBuffer(rgba: Uint8Array): ArrayBuffer {
-    const { buffer } = rgba;
-    if(buffer instanceof ArrayBuffer && rgba.byteOffset === 0 && rgba.byteLength === buffer.byteLength) {
+/** The bytes of `bytes` as a buffer of their own, so they can be transferred. */
+function ownBuffer(bytes: Uint8Array): ArrayBuffer {
+    const { buffer } = bytes;
+    if(buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === buffer.byteLength) {
         return buffer;
     }
-    return new Uint8Array(rgba).buffer;
+    return new Uint8Array(bytes).buffer;
 }
 
 const REPLY_TYPES: ReadonlySet<unknown> = new Set(['ok', 'opened', 'added', 'done', 'error']);
@@ -294,7 +306,7 @@ class WorkerSession implements GifEncodeSession {
             }
         });
         if(reply.type === 'error') {
-            const failure = new EncoderFailure(phase, reply.message);
+            const failure = new EncoderFailure(phase, reply.message, reply.fusedMiss);
             this.#fail(failure);
             throw failure;
         }
@@ -323,7 +335,9 @@ class WorkerSession implements GifEncodeSession {
 
     public async addFrameImage(image: GifFrameImage, atCs: number): Promise<GifFrameOutcome> {
         const phase = 'decode and add a frame';
-        return expectReply(await this.request({ type: 'frameImage', image, atCs }, phase), 'added', phase);
+        const buffer = ownBuffer(image.png);
+        const png = new Uint8Array(buffer, 0, image.png.byteLength);
+        return expectReply(await this.request({ type: 'frameImage', image: { ...image, png }, atCs }, phase, [buffer]), 'added', phase);
     }
 
     public async addFrame(rgba: Uint8Array, atCs: number): Promise<GifFrameOutcome> {

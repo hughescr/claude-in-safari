@@ -171,6 +171,7 @@ import { type Capture, type FinishedGif, GifRecordingStream, MAX_QUEUED_CAPTURE_
 import { speedForQuality } from './gif-wasm';
 import { type CaptureBrowserApi, readTabViewportSize } from './screenshot';
 import { pngDataUrlSize } from './screenshot-scale';
+import { type TickSourceReport, buildTickTimers } from './tick-timer';
 
 /** The browser APIs `gif_creator` uses: tab checks and captures, and the viewport-size script. */
 type GifBrowserApi = CaptureBrowserApi & ExecuteScriptBrowserApi;
@@ -186,7 +187,11 @@ type GifBrowserApi = CaptureBrowserApi & ExecuteScriptBrowserApi;
  */
 export const GIF_EXPORT_MAX_BYTES = 50_000_000;
 
-/** ~5fps. Tunable in a future phase if perf data warrants. */
+/**
+ * ~5fps. The interval's ticks are posted by a dedicated worker
+ * (`tick-worker.ts`): a timer on the background page itself fires about
+ * 100 ms late in Safari.
+ */
 const CAPTURE_INTERVAL_MS = 200;
 
 /**
@@ -232,27 +237,29 @@ export const GIF_BROWSER_WAIT_TIMEOUT_MS = 5000;
 export const GIF_START_MAX_MS = 3 * GIF_BROWSER_WAIT_TIMEOUT_MS + GIF_WORKER_REQUEST_TIMEOUT_MS;
 
 /**
- * The timers and the clock the recorder uses. Production: the background
- * page's globals; tests pass a deterministic stub.
+ * The timers and the clock the recorder uses. Production: the capture tick
+ * worker for the interval (`tick-timer.ts`) and the background page's globals
+ * for the rest; tests pass a deterministic stub.
  */
 export interface GifTimerApi {
+    /** Call `cb` every `ms` until the returned handle is cleared. A tick must come on time: see `tick-worker.ts`. */
     setInterval:   (cb: () => void, ms: number) => unknown
     clearInterval: (handle: unknown) => void
+    /** Where the ticks of the interval `handle` came from, for the finished-recording log line; none for a timer that does not say. */
+    tickSource?:   (handle: unknown) => TickSourceReport | undefined
     /** Call `callback` once after `ms` milliseconds; the returned function cancels it. */
     startTimeout:  (callback: () => void, ms: number) => () => void
     /** Milliseconds on a clock meant not to go backwards; the recorder never lets a reading go back all the same. */
     now:           () => number
 }
 
-/** Production timers: the background page's globals, and `performance.now()` (monotonic) for the clock. */
+/**
+ * Production timers: the capture interval is paced by a tick worker, with the
+ * page's own timer as its fallback (`buildTickTimers`); the waits are the
+ * background page's globals; `performance.now()` (monotonic) is the clock.
+ */
 const defaultGifTimerApi: GifTimerApi = {
-    setInterval:   (cb, ms) => globalThis.setInterval(cb, ms),
-    clearInterval: (h)      => {
-        // The runtime accepts both the numeric ID and the Bun/Node Timer
-        // object; we don't care which since we only stash the opaque handle.
-        // boundary cast: clearInterval is overloaded; we dispatch on whatever the matching setInterval returned
-        globalThis.clearInterval(h as Parameters<typeof globalThis.clearInterval>[0]);
-    },
+    ...buildTickTimers(),
     startTimeout: (callback, ms) => {
         const handle = globalThis.setTimeout(callback, ms);
         return () => {
@@ -301,6 +308,24 @@ interface CaptureAttempt {
     done:      Promise<void>
 }
 
+/**
+ * A recording's capture timer, with what clears it and what reports where its
+ * ticks came from, both bound when it starts to the timer API that started it:
+ * whoever ends the recording, the timer is cleared through its own source.
+ */
+interface CaptureTimer {
+    readonly clear:  () => void
+    readonly source: () => TickSourceReport | undefined
+}
+
+/** What a recording's timer ticks did, for the finished-recording log line: plain counts. */
+interface TickCounts {
+    /** Ticks that reached the recording. */
+    fired:   number
+    /** Of those, ticks that started a capture; the rest were passed over. */
+    started: number
+}
+
 /** One `start_recording`'s recording of a tab. See the file comment. */
 interface Recording {
     readonly tabId:   number
@@ -315,7 +340,11 @@ interface Recording {
     stream?:          GifRecordingStream
     /** The recording's frame sizes: the GIF's, fixed by its first capture, and the last capture's. */
     geometry:         FrameGeometry
-    timer:            unknown
+    /** The capture timer, while it runs. */
+    timer?:           CaptureTimer
+    /** Where the timer's ticks came from, as it reported when it was cleared (none: it does not say). */
+    tickSource?:      TickSourceReport
+    ticks:            TickCounts
     /** The capture in progress (the first, a tick's or the final one), until it is done; no other capture starts meanwhile. */
     inFlight?:        CaptureAttempt
     /**
@@ -367,16 +396,43 @@ const stateByTab = new Map<number, Recording>();
  */
 export const MAX_GIF_TABS = 16;
 
-function clearTimer(rec: Recording, timerApi: GifTimerApi): void {
-    if(rec.timer !== undefined) {
-        timerApi.clearInterval(rec.timer);
-        rec.timer = undefined;
+/** Start `rec`'s capture timer through `record`'s timer API, which then also clears it and reports its source. */
+function startTimer(rec: Recording, record: RecordDeps): CaptureTimer {
+    const timerApi = record.timer;
+    const handle = timerApi.setInterval(() => {
+        captureTick(rec, record);
+    }, CAPTURE_INTERVAL_MS);
+    return {
+        clear: () => {
+            timerApi.clearInterval(handle);
+        },
+        source: () => timerApi.tickSource?.(handle),
+    };
+}
+
+/**
+ * Clear the recording's capture timer, through the timer API that started it:
+ * its tick worker is terminated (every path that ends a recording comes
+ * through here). Then the timer says where its ticks came from, for the log
+ * line; a report that throws is none, and changes nothing else.
+ */
+function clearTimer(rec: Recording): void {
+    const { timer } = rec;
+    if(timer === undefined) {
+        return;
+    }
+    rec.timer = undefined;
+    timer.clear();
+    try {
+        rec.tickSource = timer.source();
+    } catch{
+        rec.tickSource = undefined;
     }
 }
 
 /** Forget `rec`: stop its timer and release its encoder and GIF. Work of it still in flight then acts on nothing. Idempotent. */
-function release(rec: Recording, timerApi: GifTimerApi): void {
-    clearTimer(rec, timerApi);
+function release(rec: Recording): void {
+    clearTimer(rec);
     rec.released = true;
     rec.stream?.close();
 }
@@ -395,7 +451,7 @@ function isLive(rec: Recording): boolean {
  */
 export function resetGifStateForTesting(): void {
     for(const rec of stateByTab.values()) {
-        release(rec, defaultGifTimerApi);
+        release(rec);
     }
     stateByTab.clear();
 }
@@ -408,18 +464,18 @@ export function resetGifStateForTesting(): void {
  * GIF or its capture timer.
  *
  * Safe to call against an unknown `tabId` — no-op when there's no entry.
- * Idempotent.
+ * Idempotent. The recording's timer is cleared through the timer API that
+ * started it.
  *
  * @param tabId - tab whose recorder state should be dropped
- * @param timerApi - injected for tests; production uses {@link defaultGifTimerApi}
  */
-export function dropTabFromGifState(tabId: number, timerApi: GifTimerApi = defaultGifTimerApi): void {
+export function dropTabFromGifState(tabId: number): void {
     const rec = stateByTab.get(tabId);
     if(rec === undefined) {
         return;
     }
     rec.dropped = true;
-    release(rec, timerApi);
+    release(rec);
     stateByTab.delete(tabId);
 }
 
@@ -611,10 +667,10 @@ function parseQualityOption(options: unknown): number | undefined {
  * Evict the oldest stopped recording from `stateByTab` to make room for a
  * new tab. Throws `InvalidStateError` when no recording has stopped.
  */
-function evictOldestIdle(tabId: number, timerApi: GifTimerApi): void {
+function evictOldestIdle(tabId: number): void {
     for(const [otherTabId, other] of stateByTab) {
         if(other.phase === 'stopped') {
-            release(other, timerApi);
+            release(other);
             stateByTab.delete(otherTabId);
             return;
         }
@@ -696,7 +752,7 @@ export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) 
                 return exportRecording(parsed, record);
             }
             case 'clear': {
-                return clearRecording(parsed, record.timer);
+                return clearRecording(parsed);
             }
         }
     };
@@ -748,15 +804,42 @@ function ensureLive(rec: Recording): void {
     }
 }
 
-/** Log what the recording of `tabId` did, once it is finished (or failed); `gifBytes` is the finished GIF's length. */
-function logFinished(stream: GifRecordingStream, tabId: number, outcome: string, gifBytes: number, log: (message: string) => void): void {
+/** Where `rec`'s ticks came from and what they did, for its log line. */
+function describeTicks(rec: Recording): string {
+    const { tickSource } = rec;
+    let from = 'a timer that does not say its source';
+    if(tickSource !== undefined) {
+        from = tickSource.fallback === undefined ? 'the tick worker' : `the page's own timer (fallback: ${tickSource.fallback})`;
+    }
+    const { fired, started } = rec.ticks;
+    return `ticks from ${from}: ${fired.toString()} fired, ${started.toString()} started a capture, ${(fired - started).toString()} passed over`;
+}
+
+/** What the recording `rec` did, once it is finished (or failed); `gifBytes` is the finished GIF's length. */
+function finishedLine(rec: Recording, stream: GifRecordingStream, outcome: string, gifBytes: number): string {
     const s = stream.stats;
-    log(
-        `gif_creator: the recording of tab ${tabId.toString()} ${outcome}: ${s.captures.toString()} captures, `
-        + `${s.decoded.toString()} decoded, ${s.identical.toString()} byte-identical to the one before (not decoded), `
-        + `${s.folded.toString()} identical after decoding (folded by the encoder), ${s.localPalettes.toString()} local palettes, `
-        + `${s.skipped.toString()} skipped (queue full), GIF ${gifBytes.toString()} bytes; ${stream.decodePath}`
-    );
+    const refused = s.fusedMisses === 0 ? '' : `; the capture pass refused ${s.fusedMisses.toString()}, the first because ${s.fusedMiss ?? 'of an unknown reason'}`;
+    return [
+        `gif_creator: the recording of tab ${rec.tabId.toString()} ${outcome}: ${s.captures.toString()} captures, `,
+        `${s.decoded.toString()} decoded (${s.fused.toString()} fused decodes in the WebAssembly capture pass, `,
+        `${s.unchangedRows.toString()} GIF rows skipped as unchanged since the capture before in the frames the encoder took, `,
+        `${s.fallback.toString()} fallback decodes with the browser's decoder${refused}), `,
+        `${s.identical.toString()} byte-identical to the one before (not decoded), `,
+        `${s.folded.toString()} identical after decoding (folded by the encoder), `,
+        `${s.localPalettes.toString()} local palettes (${s.carriedPalettes.toString()} carried from an earlier frame, `,
+        `${s.patchedPalettes.toString()} patched with the colours they lacked, `,
+        `${(s.localPalettes - s.carriedPalettes - s.patchedPalettes).toString()} newly made for their frame), `,
+        `${s.skipped.toString()} skipped (queue full), GIF ${gifBytes.toString()} bytes; ${stream.decodePath}; ${describeTicks(rec)}`,
+    ].join('');
+}
+
+/** Log {@link finishedLine}. The line is a diagnostic: a log sink that throws changes nothing of the recording. */
+function logFinished(rec: Recording, stream: GifRecordingStream, outcome: string, gifBytes: number, log: (message: string) => void): void {
+    try {
+        log(finishedLine(rec, stream, outcome, gifBytes));
+    } catch{
+        // Nothing to do: the recording's outcome is its own, logged or not.
+    }
 }
 
 /** A rejection handler for best-effort waits whose failure is accounted for elsewhere (a capture that took nothing is `missed`). */
@@ -791,7 +874,7 @@ async function beginStop(rec: Recording, record: RecordDeps, cap: AutoStop | und
         return rec.stop;
     }
     rec.phase = 'stopping';
-    clearTimer(rec, record.timer);
+    clearTimer(rec);
     rec.durationMs = recordingTime(rec);
     rec.autoStop = cap;
     const stop = finishStop(rec, record, final);
@@ -842,7 +925,7 @@ async function finishStop(rec: Recording, record: RecordDeps, final: boolean): P
     } finally {
         stream.close();
         markStopped(rec);
-        logFinished(stream, rec.tabId, outcome, gifBytes, record.log);
+        logFinished(rec, stream, outcome, gifBytes, record.log);
     }
 }
 
@@ -919,10 +1002,10 @@ async function beginStart(params: GifCreatorParams, record: RecordDeps, current:
     // A clean slate: the tab's stopped recording, and its GIF, go.
     if(current === undefined) {
         if(stateByTab.size >= MAX_GIF_TABS) {
-            evictOldestIdle(params.tabId, record.timer);
+            evictOldestIdle(params.tabId);
         }
     } else {
-        release(current, record.timer);
+        release(current);
         stateByTab.delete(params.tabId);
     }
     const rec: Recording = {
@@ -931,7 +1014,7 @@ async function beginStart(params: GifCreatorParams, record: RecordDeps, current:
         phase:        'starting',
         released:     false,
         geometry:     {},
-        timer:        undefined,
+        ticks:        { fired: 0, started: 0 },
         dropped:      false,
         stopReported: false,
     };
@@ -991,9 +1074,7 @@ async function setUp(rec: Recording, record: RecordDeps): Promise<GifCreatorResu
             throw stream.failure;
         }
         rec.phase = 'recording';
-        rec.timer = record.timer.setInterval(() => {
-            captureTick(rec, record);
-        }, CAPTURE_INTERVAL_MS);
+        rec.timer = startTimer(rec, record);
         return {
             tabId:      rec.tabId,
             action:     'start_recording',
@@ -1004,7 +1085,7 @@ async function setUp(rec: Recording, record: RecordDeps): Promise<GifCreatorResu
         if(isLive(rec)) {
             stateByTab.delete(rec.tabId);
         }
-        release(rec, record.timer);
+        release(rec);
         throw err;
     }
 }
@@ -1012,9 +1093,11 @@ async function setUp(rec: Recording, record: RecordDeps): Promise<GifCreatorResu
 /**
  * One interval tick of `rec`: stop it at a cap or after a failure, else
  * capture a frame, unless a capture of it is still in progress or still
- * outstanding in the browser (then this tick takes none).
+ * outstanding in the browser (then this tick takes none). Every tick counts
+ * in `rec.ticks`: fired, and started a capture or passed over.
  */
 function captureTick(rec: Recording, record: RecordDeps): void {
+    rec.ticks.fired += 1;
     if(rec.phase !== 'recording' || rec.released) {
         return;
     }
@@ -1024,6 +1107,7 @@ function captureTick(rec: Recording, record: RecordDeps): void {
         return;
     }
     if(!captureOutstanding(rec)) {
+        rec.ticks.started += 1;
         startCapture(rec, record);
     }
 }
@@ -1116,7 +1200,7 @@ async function captureTabFrame(rec: Recording, record: RecordDeps): Promise<Capt
 }
 
 /**
- * Keep `capture` for the encoder: its PNG `Blob`, its own size (from the PNG
+ * Keep `capture` for the encoder: its PNG's bytes, its own size (from the PNG
  * header) and the size it is drawn at in the GIF ({@link planFrameSize}: the
  * viewport's size is read only for the recording's first capture and when a
  * capture's pixel size differs from the one before it). A capture whose size
@@ -1280,8 +1364,8 @@ async function exportRecording(params: GifCreatorParams, record: RecordDeps): Pr
     return out;
 }
 
-function clearRecording(params: GifCreatorParams, timerApi: GifTimerApi): GifCreatorResult {
-    dropTabFromGifState(params.tabId, timerApi);
+function clearRecording(params: GifCreatorParams): GifCreatorResult {
+    dropTabFromGifState(params.tabId);
     return {
         tabId:      params.tabId,
         action:     'clear',

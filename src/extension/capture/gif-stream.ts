@@ -21,12 +21,15 @@
  *      not fit is skipped and counted ({@link GifStreamStats.skipped}); the
  *      frame before it stays on screen until the next capture that is added
  *      (or the GIF's end), so the GIF's timing stays true.
- *   3. **Queued**, as a PNG `Blob` with its sizes ({@link GifFrameImage}),
- *      then handed to the worker in capture order, one at a time: the worker
- *      decodes and scales it and adds it to the growing GIF (or, for a worker
- *      without the image APIs, the page decodes it with the same drawing
- *      code, `gif-pixels.ts`, and sends the pixels). Nothing of it is kept
- *      once the worker has added it.
+ *   3. **Queued**, as its PNG's bytes with its sizes ({@link GifFrameImage}),
+ *      then handed to the worker in capture order, one at a time (the bytes'
+ *      buffer transferred): the worker decodes and scales it — in the
+ *      encoder's WebAssembly capture pass when it can, else with the browser's
+ *      decoder — and adds it to the growing GIF (or, for a worker without the
+ *      image APIs, the page decodes it with the same drawing code,
+ *      `gif-pixels.ts`, and sends the pixels). Nothing of it is kept once the
+ *      worker has added it. Who decoded each capture is counted
+ *      ({@link GifStreamStats.fused}, {@link GifStreamStats.fallback}).
  *
  * Every time is on the recording's clock (ms since it started) and is
  * clamped to {@link GifStreamDeps.maxEndMs}, the recording's duration cap.
@@ -73,15 +76,16 @@
  */
 
 import { InternalError } from '../../errors';
-import type { GifEncodeSession } from './gif-encoder';
+import type { GifEncodeSession, GifFrameOutcome } from './gif-encoder';
 import type { GifFramesApi } from './gif-frames';
 import type { GifFrameImage } from './gif-pixels';
 import type { FinishedGifBytes, GifEncoderStats } from './gif-wasm';
 import type { PixelSize } from './screenshot-scale';
 
 /**
- * The most bytes of captures (PNGs as captured) that may wait for the GIF
- * worker at once: 100 MB, about 50 captures of a 2056 × 1238 page at 2×
+ * The most bytes of captures (PNGs as captured, which is what a queued
+ * capture holds) that may wait for the GIF worker at once: 100 MB, about 50
+ * captures of a 2056 × 1238 page at 2×
  * (about 2 MB each), ten seconds of recording at five captures a second. The
  * queue only fills while the worker is slower than the capture rate; a capture
  * that does not fit is skipped ({@link GifStreamStats.skipped}), which keeps a
@@ -95,13 +99,21 @@ export type CaptureOutcome = 'ended' | 'identical' | 'queued' | 'skipped';
 /** What the stream did with a recording's captures, for the background page's log. */
 export interface GifStreamStats extends GifEncoderStats {
     /** Captures offered. */
-    captures:  number
+    captures:    number
     /** Captures byte-identical to the one before, never decoded. */
-    identical: number
+    identical:   number
     /** Captures left out because the queue was full. */
-    skipped:   number
-    /** Captures decoded (by the worker or the page). */
-    decoded:   number
+    skipped:     number
+    /** Captures decoded (by the worker or the page): {@link GifStreamStats.fused} and {@link GifStreamStats.fallback}. */
+    decoded:     number
+    /** Captures decoded in the encoder's WebAssembly capture pass (one the encoder then refused for the GIF's size limit included). */
+    fused:       number
+    /** Captures decoded with the browser's image decoder (in the worker or on the page). */
+    fallback:    number
+    /** Of those, captures the capture pass was given and refused. */
+    fusedMisses: number
+    /** Why the capture pass refused the first capture it refused. */
+    fusedMiss:   string | undefined
 }
 
 /** A capture: its PNG data URL and when it was taken (ms on the recording's clock). */
@@ -110,7 +122,7 @@ export interface Capture {
     at:      number
 }
 
-/** A capture ready to queue: the PNG `Blob` with its sizes, and the GIF's size. */
+/** A capture ready to queue: its PNG's bytes with its sizes, and the GIF's size. */
 export interface PreparedCapture {
     image: GifFrameImage
     gif:   PixelSize
@@ -206,13 +218,38 @@ function asFailure(err: unknown, phase: string): InternalError {
     return new InternalError(`gif_creator: the recording failed while trying to ${phase}: ${cause}`, { tool: 'gif_creator', phase });
 }
 
+/**
+ * Why the capture pass refused the capture whose decode then failed with
+ * `err` (the worker's `error` reply carries it; `gif-encoder.ts` keeps it on
+ * the failure as `fusedMiss`), if it did.
+ */
+function fusedMissOf(err: unknown): string | undefined {
+    const reason = err instanceof Error ? (err as { fusedMiss?: unknown }).fusedMiss : undefined;
+    return typeof reason === 'string' ? reason : undefined;
+}
+
 function isObjectWithPhase(data: unknown): boolean {
     return typeof data === 'object' && data !== null && typeof (data as { phase?: unknown }).phase === 'string';
 }
 
 /** One recording's captures on their way into its GIF. See the file comment. */
 export class GifRecordingStream {
-    readonly stats: GifStreamStats = { captures: 0, identical: 0, skipped: 0, decoded: 0, gifBytes: 0, folded: 0, localPalettes: 0 };
+    readonly stats: GifStreamStats = {
+        captures:        0,
+        identical:       0,
+        skipped:         0,
+        decoded:         0,
+        fused:           0,
+        fallback:        0,
+        fusedMisses:     0,
+        fusedMiss:       undefined,
+        gifBytes:        0,
+        folded:          0,
+        localPalettes:   0,
+        carriedPalettes: 0,
+        patchedPalettes: 0,
+        unchangedRows:   0,
+    };
 
     readonly #deps:     GifStreamDeps;
     /** The latest time, in hundredths of a second. */
@@ -456,10 +493,13 @@ export class GifRecordingStream {
                 return;
             }
             const outcome = await this.#send(item);
-            this.stats.decoded += 1;
+            this.#countDecode(outcome);
             this.stats.gifBytes = outcome.stats.gifBytes;
             this.stats.folded = outcome.stats.folded;
             this.stats.localPalettes = outcome.stats.localPalettes;
+            this.stats.carriedPalettes = outcome.stats.carriedPalettes;
+            this.stats.patchedPalettes = outcome.stats.patchedPalettes;
+            this.stats.unchangedRows = outcome.stats.unchangedRows;
             if(outcome.fits) {
                 this.#added += 1;
             } else {
@@ -468,13 +508,35 @@ export class GifRecordingStream {
                 this.#deps.onFull();
             }
         } catch (err) {
+            // A capture the capture pass refused before the browser's decoder failed on it: its refusal counts (not a decode), and a
+            // finish, which logs the stats, waits for this call.
+            this.#countRefusal(fusedMissOf(err));
             this.#fail(err, 'add a frame');
         } finally {
             this.#queuedBytes -= item.bytes;
         }
     }
 
-    async #send(item: Queued): Promise<{ fits: boolean, stats: GifEncoderStats }> {
+    /** Count who decoded a capture the worker added (or refused for the GIF's size). */
+    #countDecode(outcome: GifFrameOutcome): void {
+        this.stats.decoded += 1;
+        if(outcome.decodedBy === 'fused') {
+            this.stats.fused += 1;
+            return;
+        }
+        this.stats.fallback += 1;
+        this.#countRefusal(outcome.fusedMiss);
+    }
+
+    /** Count a refusal of the capture pass, for `reason` (none: there was none). */
+    #countRefusal(reason: string | undefined): void {
+        if(reason !== undefined) {
+            this.stats.fusedMisses += 1;
+            this.stats.fusedMiss ??= reason;
+        }
+    }
+
+    async #send(item: Queued): Promise<GifFrameOutcome> {
         const { session } = this.#deps;
         if(!this.#started) {
             await session.start(this.#gif ?? item.image.fit);

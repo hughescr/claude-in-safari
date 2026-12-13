@@ -132,7 +132,10 @@ export async function withImageFakes<T>(options: ImageFakeOptions, body: (calls:
         OffscreenCanvas: FakeCanvas,
         fetch:           (url: string) => {
             calls.fetches.push(url);
-            return Promise.resolve({ blob: () => Promise.resolve(new Blob([new Uint8Array([9, 9])], { type: 'image/png' })) });
+            return Promise.resolve({
+                blob:        () => Promise.resolve(new Blob([new Uint8Array([9, 9])], { type: 'image/png' })),
+                arrayBuffer: () => Promise.resolve(new Uint8Array([9, 9]).buffer),
+            });
         },
         createImageBitmap: fakeCreateImageBitmap,
     });

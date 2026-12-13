@@ -7,12 +7,15 @@
  *
  * A capture (`captureVisibleTab`, a PNG data URL at device resolution, e.g.
  * 4112 × 2476 for a 2056 × 1238 viewport on a 2× display) waits for the
- * worker untouched: its bytes as a PNG `Blob` ({@link GifFramesApi.keep}: the
- * data URL's base64 text turned into bytes, no pixel decoded, scaled or
- * re-encoded), with its own pixel size (read from the PNG header) and the
- * size it is drawn at inside the GIF (`fit`, from {@link planFrameSize}). The
- * worker decodes and scales it once ({@link GifFrameImage}, `gif-pixels.ts`)
- * and nothing of it is kept after that.
+ * worker untouched: its PNG's bytes ({@link GifFramesApi.keep}: the data URL's
+ * base64 text decoded by the engine's own `Uint8Array.fromBase64`, no pixel
+ * decoded, scaled or re-encoded), with its own pixel size (read from the PNG
+ * header) and the size it is drawn at inside the GIF (`fit`, from
+ * {@link planFrameSize}). The bytes are handed to the worker without a copy
+ * (their buffer is transferred); the worker decodes and scales the capture
+ * ({@link GifFrameImage}, `gif-pixels.ts`; twice only when the capture pass
+ * refuses it part-way) and nothing of it is kept
+ * after that.
  *
  * ## One size for the whole recording
  *
@@ -28,13 +31,13 @@
  * never changes the GIF's size or stretches a frame.
  */
 
-import { type GifFrameImage, fitWithin, frameToRgba, sameSize } from './gif-pixels';
+import { type GifFrameImage, fitWithin, frameToRgba, pngBlob, sameSize } from './gif-pixels';
 import { type PixelSize, screenshotResizeTarget } from './screenshot-scale';
 
 /** Keeping captures and, when the worker cannot, turning them into pixels. Production: {@link defaultGifFramesApi}; tests inject their own. */
 export interface GifFramesApi {
-    /** The PNG `dataUrl`'s bytes as a `Blob`; no pixel is decoded. */
-    keep:   (dataUrl: string) => Promise<Blob>
+    /** The PNG `dataUrl`'s bytes, in a buffer of their own; no pixel is decoded. */
+    keep:   (dataUrl: string) => Promise<Uint8Array<ArrayBuffer>>
     /** The capture's RGBA pixels at `width` × `height`, drawn on the page (the fallback path). */
     decode: (frame: GifFrameImage, width: number, height: number) => Promise<Uint8Array>
 }
@@ -80,10 +83,27 @@ export async function planFrameSize(
     return geometry.target;
 }
 
-/** {@link GifFramesApi.keep} in the background page: `fetch` of a data URL decodes its base64 text and nothing else. */
-async function keepCapture(dataUrl: string): Promise<Blob> {
+/**
+ * {@link GifFramesApi.keep} in the background page: the base64 text after the
+ * data URL's comma, decoded by `Uint8Array.fromBase64` (measured in Bun, which
+ * runs Safari's engine: 0.45 ms for a 2.9 MB capture, a third of what `fetch`
+ * of the data URL took). An engine without it, and text it refuses (a data
+ * URL may percent-escape its base64, e.g. `%3D` for the padding), `fetch`es
+ * the data URL, which decodes its text and nothing else; only when that fails
+ * too is the capture unreadable. The caller has checked that the data URL is
+ * a PNG's (`pngDataUrlSize`).
+ */
+async function keepCapture(dataUrl: string): Promise<Uint8Array<ArrayBuffer>> {
+    const { fromBase64 } = Uint8Array as { fromBase64?: unknown };
+    if(typeof fromBase64 === 'function') {
+        try {
+            return Uint8Array.fromBase64(dataUrl.slice(dataUrl.indexOf(',') + 1));
+        } catch{
+            // Not plain base64: the data URL's own decoding below decides.
+        }
+    }
     const response = await fetch(dataUrl);
-    return response.blob();
+    return new Uint8Array(await response.arrayBuffer());
 }
 
 /**
@@ -92,7 +112,7 @@ async function keepCapture(dataUrl: string): Promise<Blob> {
  * black, as RGBA.
  */
 async function decodeGifFrame(frame: GifFrameImage, width: number, height: number): Promise<Uint8Array> {
-    const bitmap = await createImageBitmap(frame.png);
+    const bitmap = await createImageBitmap(pngBlob(frame));
     try {
         return frameToRgba(bitmap, frame.fit, { width, height });
     } finally {

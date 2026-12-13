@@ -29,32 +29,34 @@ function dataUrl(bytes: number, fill = 1): string {
     return `data:image/png;base64,${Buffer.from(new Uint8Array(bytes).fill(fill)).toString('base64')}`;
 }
 
-/** A capture's PNG `Blob`, tagged with its fill byte. */
+/** A capture's PNG bytes, tagged with its fill byte. */
 function prepared(capture: Capture): PreparedCapture {
     const fill = Buffer.from(capture.dataUrl.slice(capture.dataUrl.indexOf(',') + 1), 'base64')[0] ?? 0;
-    return { image: { png: new Blob([new Uint8Array([fill])]), size: GIF, fit: GIF }, gif: GIF };
+    return { image: { png: new Uint8Array([fill]), size: GIF, fit: GIF }, gif: GIF };
 }
 
 interface FakeSession extends GifEncodeSession {
     /** Each frame added: its tag (the capture's fill byte, or the first pixel byte) and capture time. */
-    added:      { tag: number, atCs: number }[]
-    started:    number
-    finishes:   number[]
+    added:       { tag: number, atCs: number }[]
+    started:     number
+    finishes:    number[]
     /** How much longer than from 0 to its end the GIF a finish returns plays (as the encoder's shortest delay can make it). */
-    extraCs:    number
-    closed:     number
+    extraCs:     number
+    closed:      number
     /** Captures whose frame is still waiting for the test to release it. */
-    waiting:    number
+    waiting:     number
     /** Answer the oldest waiting frame. */
-    release:    () => void
+    release:     () => void
     /** Answer every waiting frame, and every later one, at once. */
-    releaseAll: () => void
+    releaseAll:  () => void
     /** The worker dies with no request in flight: tell the failure listener. */
-    dieIdle:    (failure: InternalError) => void
+    dieIdle:     (failure: InternalError) => void
     /** Fail the next frame with this error. */
-    failNext?:  Error
+    failNext?:   Error
     /** Refuse frames from this tag on as not fitting. */
-    fullFrom?:  number
+    fullFrom?:   number
+    /** Captures (by tag) the worker's capture pass refuses, and why; it decodes the rest. */
+    fusedMisses: Map<number, string>
 }
 
 /** The frames a {@link FakeSession} holds back until the test releases them. */
@@ -63,8 +65,8 @@ interface Gates {
     waiting: (() => void)[]
 }
 
-/** The fake's answer to frame `tag` taken at `atCs`, once its gate opens. */
-async function answerFrame(session: FakeSession, gates: Gates, tag: number, atCs: number): Promise<GifFrameOutcome> {
+/** The fake's answer to frame `tag` taken at `atCs`, once its gate opens; `image`: a capture the worker decodes (else pixels from the page). */
+async function answerFrame(session: FakeSession, gates: Gates, tag: number, atCs: number, image: boolean): Promise<GifFrameOutcome> {
     if(!gates.open) {
         session.waiting += 1;
         await new Promise<void>((resolve) => {
@@ -80,7 +82,12 @@ async function answerFrame(session: FakeSession, gates: Gates, tag: number, atCs
     if(fits) {
         session.added.push({ tag, atCs });
     }
-    return { fits, stats: { gifBytes: 100 * session.added.length, folded: 0, localPalettes: 0 } };
+    const stats = { gifBytes: 100 * session.added.length, folded: 0, localPalettes: 0, carriedPalettes: 0, patchedPalettes: 0, unchangedRows: 0 };
+    if(!image) {
+        return { fits, stats, decodedBy: 'page' };
+    }
+    const fusedMiss = session.fusedMisses.get(tag);
+    return fusedMiss === undefined ? { fits, stats, decodedBy: 'fused' } : { fits, stats, decodedBy: 'image', fusedMiss };
 }
 
 function fakeSession(decodesImages = true): FakeSession {
@@ -99,8 +106,9 @@ function fakeSession(decodesImages = true): FakeSession {
             session.started += 1;
             return Promise.resolve();
         },
-        addFrameImage: async (image, atCs) => answerFrame(session, gates, new Uint8Array(await image.png.arrayBuffer())[0] ?? -1, atCs),
-        addFrame:      async (rgba, atCs) => answerFrame(session, gates, rgba[0] ?? -1, atCs),
+        addFrameImage: async (image, atCs) => answerFrame(session, gates, image.png[0] ?? -1, atCs, true),
+        addFrame:      async (rgba, atCs) => answerFrame(session, gates, rgba[0] ?? -1, atCs, false),
+        fusedMisses:   new Map(),
         finish:        (endCs) => {
             session.finishes.push(endCs);
             return Promise.resolve({ gif: new Uint8Array([0x47, 0x49, 0x46]), durationCs: endCs + session.extraCs });
@@ -132,9 +140,9 @@ function pageFrames(): GifFramesApi & { decodes: number } {
     const frames = {
         decodes: 0,
         keep:    () => Promise.reject(new Error('the stream never keeps captures itself')),
-        decode:  async (image: GifFrameImage) => {
+        decode:  (image: GifFrameImage) => {
             frames.decodes += 1;
-            return new Uint8Array([new Uint8Array(await image.png.arrayBuffer())[0] ?? -1]);
+            return Promise.resolve(new Uint8Array([image.png[0] ?? -1]));
         },
     };
     return frames;
@@ -226,6 +234,41 @@ describe('GifRecordingStream', () => {
         expect(finished.durationMs).toBe(610);
         expect(h.stream.frameCount).toBe(3);
         expect(h.stream.stats).toMatchObject({ captures: 3, decoded: 3, identical: 0, skipped: 0 });
+    });
+
+    it('counts who decoded each capture, and why the capture pass refused the first it refused', async () => {
+        const h = harness();
+        h.session.fusedMisses.set(2, 'the PNG is damaged or cut short');
+        h.session.fusedMisses.set(3, 'another reason');
+        h.session.releaseAll();
+        for(const tag of [1, 2, 3, 4]) {
+            await h.offer(10, tag, 100 * tag);
+        }
+        await h.stream.finish(false, 600);
+        expect(h.stream.stats).toMatchObject({
+            decoded:     4,
+            fused:       2,
+            fallback:    2,
+            fusedMisses: 2,
+            fusedMiss:   'the PNG is damaged or cut short',
+        });
+    });
+
+    it('counts the capture pass\'s refusal of a capture whose fallback decode failed, and no decode', async () => {
+        const h = harness();
+        h.session.failNext = Object.assign(new Error('the image could not be decoded'), { fusedMiss: 'the PNG is damaged or cut short' });
+        h.session.releaseAll();
+        await h.offer(10, 1, 0);
+        await expect(h.stream.finish(true, 100)).rejects.toThrow('the image could not be decoded');
+        expect(h.stream.stats).toMatchObject({ decoded: 0, fused: 0, fallback: 0, fusedMisses: 1, fusedMiss: 'the PNG is damaged or cut short' });
+    });
+
+    it('counts a capture the page decoded as a fallback decode, not a refusal of the capture pass', async () => {
+        const h = harness({ decodesImages: false });
+        h.session.releaseAll();
+        await h.offer(10, 1, 0);
+        await h.stream.finish(false, 100);
+        expect(h.stream.stats).toMatchObject({ decoded: 1, fused: 0, fallback: 1, fusedMisses: 0, fusedMiss: undefined });
     });
 
     it('finishes only after every capture offered before has been added, however slow the worker', async () => {
